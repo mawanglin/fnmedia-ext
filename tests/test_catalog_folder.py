@@ -30,6 +30,12 @@ def _brief(g="cat-og"):
 
 
 class CatalogFolderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # 本组只验证 CMS 冷片绑定；小雅固定卡由独立测试覆盖，避免本机启用配置影响总数。
+        xy_off = patch.object(appmod, "_xiaoya_available", return_value=False)
+        xy_off.start()
+        self.addCleanup(xy_off.stop)
+
     async def test_folder_calls_ensure_bound_when_not_in_store(self):
         g = "cat-cold-1"
         bound = _brief(g)
@@ -72,6 +78,7 @@ class CatalogFolderTests(unittest.IsolatedAsyncioTestCase):
             resp = await appmod._vod_line_folder(
                 g, {}, clientmod.Client(kind="ios"))
         data = json.loads(resp.body)["data"]
+        # 未命中返回空列表，客户端保持「加载中」并自动重试，后台绑定命中后出线路
         self.assertEqual(data["total"], 0)
         self.assertEqual(data["list"], [])
 

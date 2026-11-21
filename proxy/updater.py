@@ -61,6 +61,7 @@ _STATE: dict = {
 
 _ROOT = Path(__file__).resolve().parent.parent
 _STATE_FILE = Path("/tmp/fnmedia-update/state.json")
+_APPLY_RESULT_FILE = Path("/tmp/fnmedia-update/apply-result")
 
 
 def _persist() -> None:
@@ -77,15 +78,38 @@ def _persist() -> None:
         pass
 
 
+def _apply_result_text() -> str:
+    try:
+        return _APPLY_RESULT_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
 def _restore() -> None:
     try:
         if _STATE_FILE.exists():
             snap = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
-            # 重启后若停在“下载/安装中”，说明安装已接管，归一成完成态
-            if snap.get("status") in ("downloading", "installing"):
-                snap["status"] = "done"
-                snap["progress"] = "安装完成，服务已重启"
-                snap["finished_at"] = time.time()
+            status = snap.get("status")
+            result = _apply_result_text()
+            # 下载阶段尚未启动独立升级脚本，服务重启只能重试，不能伪装完成。
+            if status == "downloading":
+                snap.update(status="error",
+                            progress="下载阶段被重启中断，请重新发起更新",
+                            last_error="更新在下载阶段被重启中断",
+                            finished_at=time.time())
+            elif status in ("installing", "done"):
+                # 只有独立升级脚本的明确结果才能进入终态；脚本尚无结果时保持安装中。
+                if result.startswith("OK "):
+                    snap.update(status="done", progress="安装完成，服务已重启并确认",
+                                updated_version=result[3:].strip()
+                                or snap.get("updated_version", ""),
+                                finished_at=time.time(), last_error="")
+                elif result.startswith("FAIL"):
+                    err = result[4:].strip() or "独立升级脚本执行失败"
+                    snap.update(status="error", progress=f"更新失败：{err}",
+                                last_error=err, finished_at=time.time())
+                else:
+                    snap["progress"] = "正在应用更新，等待脚本结果确认…"
             _STATE.update(snap)
     except Exception:  # noqa: BLE001
         pass
@@ -109,19 +133,15 @@ def current_version() -> str:
     return "0.0.0"
 
 
-def _vtuple(v: str) -> tuple:
-    """x.y.z 加自有小版本：'1.0.0-1'（VERSION）与 'v1.0.0-n1'（tag）都解析为 (1, 0, 0, 1)；
-    上游预发布段（如 '1.0.1-beta.1-1' / 'v1.0.1-beta.1-n1'）忽略，只取末尾的自有小版本。"""
-    s = str(v or "")
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", s)
-    if not m:
-        return (0, 0, 0, 0)
-    r = re.search(r"-n?(\d+)$", s)
-    return tuple(int(x) for x in m.groups()) + (int(r.group(1)) if r else 0,)
+def _own_rev(v: str) -> int:
+    """末尾的自有小版本：'1.4.0-1'（VERSION）与 'v1.4.0-n1'（tag）都取 1；没有则 0。"""
+    r = re.search(r"-n?(\d+)$", str(v or ""))
+    return int(r.group(1)) if r else 0
 
 
 def is_newer(latest: str, current: str | None = None) -> bool:
-    return _vtuple(latest) > _vtuple(current or current_version())
+    cur = current or current_version()
+    return (_version_key(latest), _own_rev(latest)) > (_version_key(cur), _own_rev(cur))
 
 
 def edition_full() -> bool:
@@ -147,15 +167,75 @@ def _pick_asset(assets: list[dict], full: bool = False, arch: str | None = None)
     return None
 
 
+def _version_key(tag: str) -> tuple:
+    """Release tag → 可比较版本元组（兼容 1.0.1-beta.1 这类预发布号）。
+
+    正式版 > 同基础版本的任何预发布（beta 切回正式通道时能检测到正式版更新）；
+    预发布之间按 alpha<beta<rc 及序号比较。元组第 4 位 1=正式/0=预发布。"""
+    t = str(tag or "").lstrip("vV")
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?", t)
+    major = int(m.group(1)) if m else 0
+    minor = int(m.group(2)) if m and m.group(2) is not None else 0
+    patch = int(m.group(3)) if m and m.group(3) is not None else 0
+    pre = re.search(r"(alpha|beta|rc)[.\-]?(\d*)", t, re.I)
+    if pre:
+        rank = {"alpha": 0, "beta": 1, "rc": 2}.get(pre.group(1).lower(), 1)
+        num = int(pre.group(2)) if pre.group(2) else 0
+        return (major, minor, patch, 0, rank, num)
+    return (major, minor, patch, 1, 0, 0)
+
+
+def _get_channel() -> str:
+    """更新通道：stable=仅正式版；beta=正式+预发布。默认 stable。"""
+    try:
+        ch = str(_config.config.get().get("update_channel", "stable")
+                 or "stable").strip().lower()
+        return ch if ch in ("stable", "beta") else "stable"
+    except Exception:
+        return "stable"
+
+
 def _fetch_release_sync() -> dict | None:
-    """拉取 latest Release（同步，固定在工作线程执行，绝不阻塞事件循环）。"""
-    with httpx.Client(timeout=15, follow_redirects=True, trust_env=False,
-                      headers={"Accept": "application/vnd.github+json",
-                               "User-Agent": "fnmedia-ext-updater"}) as client:
-        r = client.get(f"{API_BASE}/latest")
-        if r.status_code != 200:
-            raise RuntimeError(f"GitHub 返回 {r.status_code}")
-        return r.json()
+    """拉取最新 Release（同步，固定在工作线程执行，绝不阻塞事件循环）。
+
+    注意不能只用 /releases/latest：GitHub 的 latest 端点会跳过 prerelease，
+    导致公开测试版（如 1.0.1-beta.1）永远检测不到。这里拉 Release 列表，
+    取非草稿中版本号最高的一个（含预发布）。同时复用预留的更新/订阅代理通道，
+    国内直连 api.github.com 不稳定时可经代理获取。
+    """
+    headers = {"Accept": "application/vnd.github+json",
+               "User-Agent": "fnmedia-ext-updater"}
+    last_err = ""
+    for proxy in _proxy_candidates():
+        try:
+            kwargs = dict(timeout=httpx.Timeout(20, connect=12),
+                          follow_redirects=True, trust_env=False,
+                          headers=headers)
+            if proxy:
+                kwargs["proxy"] = proxy
+            with httpx.Client(**kwargs) as client:
+                r = client.get(f"{API_BASE}?per_page=20")
+                if r.status_code != 200:
+                    raise RuntimeError(f"GitHub 返回 {r.status_code}")
+                releases = r.json()
+            # 过滤草稿；按更新通道筛选：stable 仅正式版，beta 正式+预发布。
+            # Moo 商店只推正式版，beta 通道由本更新器直连 GitHub Release 提供。
+            channel = _get_channel()
+            candidates = [x for x in releases
+                          if isinstance(x, dict) and not x.get("draft")]
+            if channel == "stable":
+                candidates = [x for x in candidates if not x.get("prerelease")]
+            if not candidates:
+                raise RuntimeError(f"当前更新通道（{channel}）无可用 Release")
+            candidates.sort(
+                key=lambda x: _version_key(x.get("tag_name", "")),
+                reverse=True)
+            return candidates[0]
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{'代理' if proxy else '直连'}：" \
+                       f"{type(exc).__name__} {str(exc)[:80]}"
+            continue
+    raise RuntimeError("检查更新的所有网络通道均失败：" + last_err)
 
 
 def _normalize(release: dict, full: bool) -> dict:
@@ -229,6 +309,7 @@ def _snapshot() -> dict:
         "code": 0,
         "current_version": current_version(),
         "edition": "native",
+        "channel": _get_channel(),
         "status": _STATE["status"],
         "progress": _STATE["progress"],
         "last_check": _STATE["last_check"],
@@ -241,6 +322,28 @@ def _snapshot() -> dict:
 
 def _view() -> dict:
     with _LOCK:
+        # 安装由独立脚本执行；每次读状态时核对其真实结果，绝不提前报成功。
+        result = _apply_result_text()
+        changed = False
+        if _STATE["status"] in ("installing", "done"):
+            if result.startswith("OK "):
+                ver = result[3:].strip()
+                if _STATE["status"] != "done" or (
+                        ver and _STATE.get("updated_version") != ver):
+                    _STATE.update(status="done",
+                                  progress="安装完成，服务已重启并确认",
+                                  updated_version=ver
+                                  or _STATE.get("updated_version", ""),
+                                  finished_at=time.time(), last_error="")
+                    changed = True
+            elif result.startswith("FAIL"):
+                err = result[4:].strip() or "独立升级脚本执行失败"
+                if _STATE["status"] != "error" or _STATE.get("last_error") != err:
+                    _STATE.update(status="error", progress=f"更新失败：{err}",
+                                  last_error=err, finished_at=time.time())
+                    changed = True
+        if changed:
+            _persist()
         return _snapshot()
 
 
@@ -515,10 +618,10 @@ def _blocking_install(info: dict, binp: str) -> None:
         _launch_transient_updater(pkg_path, info["version"])
 
         with _LOCK:
-            _STATE.update(status="done",
-                          progress="安装完成，服务正在重启…",
-                          updated_version=info["version"],
-                          finished_at=time.time())
+            # 脚本刚启动不代表成功；status() 必须等 apply-result=OK 才能进入 done。
+            _STATE.update(status="installing",
+                          progress="升级脚本已启动，等待执行结果确认…",
+                          updated_version=info["version"])
         _persist()
     except Exception as exc:  # noqa: BLE001
         with _LOCK:

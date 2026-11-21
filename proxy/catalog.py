@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -32,6 +34,10 @@ EMPTY_TTL = 15
 # standalone 独立库窗口结果的短缓存：挡住客户端重复打开媒体库的重复深翻
 STANDALONE_WINDOW_TTL = 60
 HTTP_TIMEOUT = 12.0
+# 元数据专用轻量身份索引（不含 lines/播放目标，不参与选线或播放绑定）。
+IDENTITY_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_identity.json"
+_IDENTITY_KEYS = ("guid", "title", "year", "type_name", "poster", "overview",
+                  "catalog_cat", "catalog_scope", "catalog_source")
 
 # 大类 -> 展示名 / MediaDB category
 CATALOG_CATEGORIES = [
@@ -52,10 +58,24 @@ _VARIETY_KW = ("综艺", "真人秀", "脱口秀", "娱乐")
 _MOVIE_KW = ("电影", "影片", "纪录片", "纪录")
 _TV_KW = ("电视", "连续剧", "剧集", "美剧", "英剧", "韩剧", "日剧", "泰剧",
           "国产剧", "港台剧", "海外剧", "番剧")
-# 明确排除的脏类（伦理/福利/资讯/解说/预告/体育/短剧等）
+# 明确排除的脏类（理论/福利/资讯/解说/预告/体育/短剧等）
 _EXCLUDE_KW = ("理论", "福利", "写真", "午夜", "解说", "预告",
                "花絮", "资讯", "新闻", "体育", "赛事", "短剧", "漫剧", "AI",
                "演员", "音乐", "MV")
+
+# 成人分类必须先于普通“XX片”归类判断。普通源直接排除；显式授权的
+# 独立源可进入 ADULT_CAT，但任何情况下都不能泄漏进跨源海量四库。
+_ADULT_CATEGORY_KW = (
+    "伦理", "情色", "色情", "成人", "三级", "限制级", "风月", "福利",
+    "写真", "午夜", "性爱", "性交", "女优", "乱伦", "熟女", "少妇",
+    "人妻", "强奸", "迷奸", "偷拍", "淫", "巨乳", "探花", "调教",
+    "车震", "近亲", "鬼父",
+)
+
+
+def _is_adult_category(name: str) -> bool:
+    n = (name or "").strip()
+    return bool(n) and any(k in n for k in _ADULT_CATEGORY_KW)
 
 # 硬红线：任何开关都不能放开。涉未成年人性化、非自愿（换脸/迷奸/强奸/偷拍等）。
 # 同时作用于“分类名”和条目标题/备注，命中即丢弃，聚合库、独立库、搜索一律不收录。
@@ -108,7 +128,7 @@ def catalog_mdb(cat: str) -> str:
 
 def classify(name: str) -> str | None:
     n = (name or "").strip()
-    if not n or any(k in n for k in _EXCLUDE_KW):
+    if not n or _is_adult_category(n) or any(k in n for k in _EXCLUDE_KW):
         return None
     if any(k in n for k in _ANIME_KW):
         return "anime"
@@ -135,6 +155,8 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     n = (name or "").strip()
     if not n or is_redline(n):
         return None
+    if _is_adult_category(n):
+        return ADULT_CAT if adult_allowed and _adult_on() else None
     cat = classify(n)
     if cat:
         return cat
@@ -195,6 +217,62 @@ class Catalog:
         # 避免客户端重复打开同一媒体库时每次都跨四类重新深翻（实测 1~5s），
         # 同时与 folder 冷片搜索争抢事件循环/连接池。短 TTL 兼顾“最近更新”新鲜度。
         self._standalone_cache: dict[tuple, tuple[float, list, int]] = {}
+        self._identity: dict[str, dict] = {}
+        self._identity_dirty = False
+        self._identity_saved = 0.0
+        self._load_identity()
+
+    def _load_identity(self) -> None:
+        try:
+            j = json.loads(IDENTITY_STATE.read_text())
+            rows = j.get("items") if isinstance(j, dict) else None
+            if isinstance(rows, dict):
+                self._identity = {str(k): dict(v) for k, v in rows.items()
+                                  if isinstance(v, dict) and v.get("guid")}
+        except Exception:
+            self._identity = {}
+
+    def _register_identity(self, briefs: list[dict]) -> None:
+        """仅记录展示层身份，绝不保存/回放线路数据。"""
+        if not briefs:
+            return
+        with self._lock:
+            for b in briefs:
+                if not b.get("guid") or not b.get("catalog_scope"):
+                    continue
+                slim = {k: b.get(k, "") for k in _IDENTITY_KEYS}
+                self._identity[b["guid"]] = slim
+            self._identity_dirty = True
+            if len(self._identity) > 30000:
+                for old in list(self._identity)[:2000]:
+                    self._identity.pop(old, None)
+
+    def _save_identity(self, force: bool = False) -> None:
+        with self._lock:
+            if not self._identity_dirty:
+                return
+            if not force and time.monotonic() - self._identity_saved < 15:
+                return
+            rows = dict(self._identity)
+            self._identity_dirty = False
+            self._identity_saved = time.monotonic()
+        try:
+            IDENTITY_STATE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = IDENTITY_STATE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"items": rows}, ensure_ascii=False,
+                                      separators=(",", ":")))
+            tmp.replace(IDENTITY_STATE)
+        except Exception:
+            with self._lock:
+                self._identity_dirty = True
+
+    def identity_of_guid(self, guid: str) -> dict | None:
+        """元数据专用身份反查（不含 lines）；播放绑定仍用 find_brief_by_guid。"""
+        if not guid:
+            return None
+        with self._lock:
+            row = self._identity.get(guid)
+            return dict(row) if row else None
 
     def reset(self) -> None:
         """清空海量库分类路由/分页/聚合缓冲（管理页一键清缓存）。
@@ -211,6 +289,12 @@ class Catalog:
             self._dense_count.clear()
             self._fallbacks.clear()
             self._standalone_cache.clear()
+            self._identity.clear()
+            self._identity_dirty = False
+            try:
+                IDENTITY_STATE.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     @staticmethod
     def _scope_key(scope: str, cat: str) -> str:
@@ -305,7 +389,11 @@ class Catalog:
                 cats = CATS if (scope == AGG_SCOPE or not _adult_on()) else CATS + [ADULT_CAT]
                 for cat in cats:
                     if scope == AGG_SCOPE:
-                        rs = [probed[(cat, sid)] for (c2, sid) in probed if c2 == cat]
+                        # 扩展源只进自己的独立库。即使它提供普通分类，也绝不
+                        # 参与跨源聚合，避免授权范围从独立库扩大到海量四库。
+                        rs = [probed[(cat, sid)] for (c2, sid) in probed
+                              if c2 == cat and not (
+                                  self._source_by_id(sid) or {}).get("adult")]
                         rs.sort(key=lambda r: -(r.get("pagecount") or 0))
                         # 聚合：首选最深的源，并附带其余可深翻源做回退
                         out[cat] = rs
@@ -491,6 +579,7 @@ class Catalog:
         dense = self._dense.setdefault(sk, [])
         if len(dense) < offset + limit:
             await self._extend_dense(scope, cat, offset + limit)
+        await asyncio.to_thread(self._save_identity)
         return dense[offset:offset + limit]
 
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
@@ -557,6 +646,11 @@ class Catalog:
     def _briefs_from_vods(self, vods: list, source: dict, route: dict,
                           scope: str, cat: str) -> list[dict]:
         from config import config as _cfg
+        # 聚合兜底：旧路由缓存、配置变更或异常源数据都不能把扩展来源/
+        # 成人分类带进海量四库。独立源仍按自身授权和分类规则处理。
+        if scope == AGG_SCOPE and (
+                source.get("adult") or _is_adult_category(route.get("type_name"))):
+            return []
         briefs = []
         for v in vods:
             try:
@@ -564,6 +658,8 @@ class Catalog:
             except Exception:
                 continue
             if not t or not t.title:
+                continue
+            if scope == AGG_SCOPE and _is_adult_category(t.type_name):
                 continue
             playable = [e for line in t.sources.values() for e in line
                         if e.direct or e.resolve]
@@ -589,6 +685,7 @@ class Catalog:
                 "catalog_cat": cat, "catalog_scope": scope,
                 "catalog_source": route["source_id"],
             })
+        self._register_identity(briefs)
         return briefs
 
     async def _load_page(self, scope: str, cat: str, page: int) -> list[dict]:

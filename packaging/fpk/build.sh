@@ -70,6 +70,8 @@ stage_arch() {
     --exclude='.release/' --exclude='*.fpk' --exclude='*.apk' --exclude='.DS_Store' \
     --exclude='/AGENTS.md' --exclude='/CLAUDE.md' \
     --exclude='/proxy/assets/guard/' --exclude='/proxy/assets/spiders/' \
+    --exclude='/proxy/assets/guard-engine/' --exclude='/proxy/no_android_router.py' \
+    --exclude='/spider-runner/android/' --exclude='/spider-runner/no_android/' --exclude='/jar/' \
     --exclude='/FORUM_POST*.md' --exclude='/FORUM_RELEASE_*.md' --exclude='/RELEASING.md' \
     "${REPO_ROOT}/" "${STAGE}/app/repo/"
   rm -f "${STAGE}/app/repo/proxy/"*local.json

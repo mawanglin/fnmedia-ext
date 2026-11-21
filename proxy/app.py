@@ -17,8 +17,10 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import os
 import re
+import struct
 import threading
 import time
 import urllib.parse
@@ -34,6 +36,7 @@ import features
 import netutil
 import providers
 import sourcehealth
+import hls_short
 import linepredict
 import t4
 from t4_service import T4Service
@@ -112,17 +115,36 @@ def _t4_node(guid):
 
 UPSTREAM_SOCK = os.environ.get("FNMEDIA_UPSTREAM_SOCK",
                                "/var/run/trim_media_upstream.sock")
-# 本服务回环基址：网盘原画/转码播放地址是根相对路径，HLS 探测/改写需经本机
-# HTTP 自调用（nginx 5666 → 本应用），不能直接喂给外站 client。
-SELF_BASE = os.environ.get("FNM_SELF_BASE", "http://127.0.0.1:5666")
+# 本服务自调用：网盘原画/转码播放地址、HLS 探测/改写等需要把根相对地址绝对化后
+# 由本机再请求一次。默认走本应用接管的 unix socket（SELF_SOCK），与 nginx 对外
+# 端口完全解耦——用户把飞牛影视改成任意非标准端口都不影响自调用（全端口兼容）。
+# 仅当显式设置 FNM_SELF_BASE（TCP 回环基址）时才退回旧的 nginx TCP 自调用。
+SELF_SOCK = os.environ.get("FNM_SELF_SOCK", "/var/run/trim_media.sock")
+SELF_BASE = os.environ.get("FNM_SELF_BASE", "http://fnmedia.self")
+_SELF_UDS = not os.environ.get("FNM_SELF_BASE")
 ONLINE_PREFIX = "/v/media/online"
 
 
 def _self_url(url: str) -> str:
-    """把本服务根相对地址绝对化为回环地址；外站绝对地址原样返回。"""
+    """把本服务根相对地址绝对化为自调用地址；外站绝对地址原样返回。"""
     if url.startswith("/"):
         return SELF_BASE.rstrip("/") + url
     return url
+
+
+def _is_self_url(url: str) -> bool:
+    """是否本服务自调用地址（_self_url 产物）。外站地址返回 False。"""
+    return isinstance(url, str) and url.startswith(SELF_BASE.rstrip("/") + "/")
+
+
+def _self_or(client, req: Request, url: str):
+    """自调用地址改走 unix socket 客户端（端口无关）；外站地址用原客户端。
+
+    显式配置 FNM_SELF_BASE 时保持 TCP 回环（_SELF_UDS=False），原样走原客户端。
+    """
+    if _SELF_UDS and _is_self_url(url):
+        return self_client(req)
+    return client
 _search_cache: dict[str, tuple[float, list]] = {}
 _search_inflight: dict[str, asyncio.Future] = {}
 CACHE_TTL = 120
@@ -648,6 +670,33 @@ def _folder_title_hint(guid: str) -> str:
 _FOLDER_FULL_FB: set[str] = set()
 
 
+def _inherit_lib_identity(guid: str, bound: dict) -> None:
+    """冷片按片名搜源绑定时，继承其来源目录的库身份（chart/catalog 标记）。
+
+    搜索聚合出的 brief 本身不带库归属；不继承的话，海量库冷片绑定后就认不出
+    所属媒体库（TMDB 按库识别等会漏掉）。纯本地反查、零网络，只补展示层身份
+    字段，不改 guid/线路/播放链。"""
+    try:
+        meta = chart_cache.get_guid(guid)
+        if meta:
+            bound["chart"] = {"title": meta.get("title", ""),
+                              "cat": meta.get("cat", ""),
+                              "cover": meta.get("cover", ""),
+                              "rating": meta.get("rating", 0)}
+            if meta.get("id"):
+                bound["douban_id"] = str(meta["id"])
+            return
+        cb = catalog.find_brief_by_guid(guid)
+        if cb is None:
+            cb = catalog.identity_of_guid(guid)
+        if cb:
+            for k in ("catalog_cat", "catalog_scope", "catalog_source"):
+                if cb.get(k) is not None:
+                    bound[k] = cb[k]
+    except Exception:
+        pass
+
+
 def _schedule_folder_full_fallback(guid: str, title: str, want_year: str) -> None:
     """快源未命中时后台跑一次全源搜索并挂到该 guid，不阻塞当前请求。"""
     if guid in _FOLDER_FULL_FB or store.get_title_by_guid(guid):
@@ -662,6 +711,7 @@ def _schedule_folder_full_fallback(guid: str, title: str, want_year: str) -> Non
             if pick is not None:
                 bound = dict(pick)
                 bound["guid"] = guid
+                _inherit_lib_identity(guid, bound)
                 store.remember_merged([bound])
         except Exception:
             pass
@@ -719,6 +769,7 @@ def _start_folder_bind(guid: str) -> asyncio.Future:
             if pick is not None:
                 bound = dict(pick)
                 bound["guid"] = guid
+                _inherit_lib_identity(guid, bound)
                 store.remember_merged([bound])
                 schedule_prewarm_title(guid, 0)
                 if not fut.done():
@@ -1005,13 +1056,13 @@ def b64d(s: str) -> str:
 
 
 async def _pan_cache_cleanup_once() -> dict:
-    """对已登录的夸克/UC 各执行一次过期转存清理（lite 无 pan 模块则跳过）。"""
+    """对已登录的夸克/UC/阿里各执行一次过期转存清理（lite 无 pan 模块则跳过）。"""
     out = {}
     try:
         ttl = int(float(config.get().get("pan_cache_ttl_hours", 6) or 6)) * 3600
     except (TypeError, ValueError):
         ttl = 6 * 3600
-    for name, modname in (("quark", "pan"), ("uc", "panuc")):
+    for name, modname in (("quark", "pan"), ("uc", "panuc"), ("ali", "panali")):
         try:
             mod = __import__(modname)
         except Exception:
@@ -1062,7 +1113,14 @@ async def lifespan(app: FastAPI):
                         await _pan_cache_cleanup_once()
                 except Exception:
                     pass
-                await asyncio.sleep(3600)
+                # 定时清理间隔（默认 6 小时，可配置）：到期转存资源按 TTL 清理，
+                # 防止持续转存撑爆网盘容量。
+                try:
+                    _iv = int(float(config.get().get(
+                        "pan_cache_cleanup_interval_hours", 6) or 6))
+                except (TypeError, ValueError):
+                    _iv = 6
+                await asyncio.sleep(max(1, _iv) * 3600)
         except asyncio.CancelledError:
             pass
     app.state.pan_cache_task = asyncio.create_task(_pan_cache_loop())
@@ -1099,6 +1157,19 @@ async def lifespan(app: FastAPI):
     app.state.update_task = asyncio.create_task(
         updater.periodic_loop(app.state.stop_update))
 
+    # 订阅按各自周期有界刷新：单次≤5、并发≤2、连续失败3次暂停；
+    # 失败保留旧源，不在起播/搜索关键路径执行。
+    async def _refresh_subscription(url: str):
+        class _Req:
+            async def json(self):
+                return {"url": url}
+        resp = await ext_import_subscription(_Req())
+        if resp.get("code") != 0:
+            raise RuntimeError(resp.get("msg") or "订阅刷新失败")
+    import subscriptions as _subs
+    app.state.subscription_task = _subs.start_scheduler(_refresh_subscription)
+
+    # 不再创建 Android resident/autostart 任务。
 
     try:
         yield
@@ -1194,7 +1265,8 @@ async def _access(request: Request, call_next):
     _hist_tokens = None
     try:
         if request.url.path.startswith(("/v/api/v1/play/", "/v/api/v1/item/",
-                                        "/v/api/v1/play", "/v/media/online")):
+                                        "/v/api/v1/play", "/v/media/online",
+                                        "/v/api/ext/skip-marks")):
             _u = fnusers.resolve(request)
             if _u.get("known"):
                 _hist_tokens = histmod.set_current_user(
@@ -1307,6 +1379,25 @@ def ext_client(req: Request) -> httpx.AsyncClient:
     return req.app.state.ext
 
 
+def self_client(req: Request | None = None) -> httpx.AsyncClient:
+    """本应用自调用客户端：经 unix socket 直达自身，端口无关（全端口兼容）。
+
+    惰性构建并缓存于 app.state；supervise 未接管（无 SELF_SOCK）时回退 ext。
+    无 Request 的后台任务可传 None，直接用全局 app。
+    """
+    st = (req.app if req is not None else app).state
+    cli = getattr(st, "self_cli", None)
+    if cli is not None and not cli.is_closed:
+        return cli
+    if not os.path.exists(SELF_SOCK):
+        return st.ext
+    cli = httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(uds=SELF_SOCK),
+        timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True)
+    st.self_cli = cli
+    return cli
+
+
 def _poster_http(req: Request) -> httpx.AsyncClient:
     """海报专用客户端（连接池与预热/播放隔离）；未就绪时回退 ext。"""
     try:
@@ -1354,7 +1445,7 @@ async def ext_get_retry(req: Request, url: str, headers: dict | None = None,
                         *, tries: int = 3, timeout: float | None = 20.0):
     """带重试的外站 GET。成功（2xx/3xx 或不可重试状态码）即返回；网络异常或
     可重试状态码指数退避后重试，最后一次把原始响应/异常交给调用方。"""
-    client = ext_client(req)
+    client = _self_or(ext_client(req), req, url)
     last_exc: Exception | None = None
     r = None
     for attempt in range(tries):
@@ -1409,6 +1500,39 @@ def _safe_response_headers(src, drop: "set[str] | None" = None) -> "dict[str, st
             continue  # 非 latin-1（含中文）头：对播放无价值，丢弃
         out[k] = v
     return out
+
+
+async def ext_get_stream_retry(req: Request, url: str, headers: dict | None = None,
+                               *, tries: int = 3, timeout: float | None = 20.0):
+    """与 ext_get_retry 相同的退避/状态语义，但不预读响应体。
+
+    仅供普通 HLS 分片做真实边下边传；调用方必须负责关闭响应。需要 AES 解密、
+    PNG 剥壳、网盘 Cookie 或非 identity 编码时，仍可 await aread() 后走整段路径。
+    """
+    client = _self_or(ext_client(req), req, url)
+    last_exc: Exception | None = None
+    r = None
+    for attempt in range(tries):
+        try:
+            request = client.build_request("GET", url, headers=headers or {},
+                                           timeout=timeout)
+            r = await client.send(request, stream=True)
+            if r.status_code not in _RETRY_STATUS or attempt == tries - 1:
+                return r
+            await r.aclose()
+        except _RETRIABLE_EXC as exc:
+            last_exc = exc
+            if r is not None:
+                try:
+                    await r.aclose()
+                except Exception:
+                    pass
+                r = None
+        if attempt < tries - 1:
+            await asyncio.sleep(0.25 * (2 ** attempt))
+    if last_exc is not None:
+        raise last_exc
+    return r  # type: ignore[return-value]
 
 
 async def forward_upstream(request: Request) -> Response:
@@ -1589,10 +1713,14 @@ async def __aggregate_briefs_inner(keyword, maxn, fast_only, soft_timeout,
     # 可选特性源不进入全局搜索（公开构建下该开关恒关，等价于不过滤）。
     sources = [s for s in config.enabled_sources()
                if not (features.ADULT and s.get("adult"))
-               and (include_t4 or s.get("kind") != "t4")]
+               and (include_t4 or s.get("kind") != "t4")
+               # 小雅只经 builtin-xiaoya 虚拟手动线调用；旧 provider 的目录占位
+               # 不得进入 store 被 best_line/竞速当成真实直链。
+               and s.get("id") != "xiaoya"]
     if fast_only:
         sources = [s for s in sources
-                   if not s.get("guard") and not s.get("spider_src")
+                   if not s.get("guard") and not s.get("guard_native")
+                   and not s.get("spider_src")
                    and not str(s.get("id", "")).startswith(("spider-", "drpy-"))
                    and s.get("api")
                    and s.get("id") not in ("dduo", "xiaoya")]
@@ -1609,6 +1737,7 @@ async def __aggregate_briefs_inner(keyword, maxn, fast_only, soft_timeout,
     loose_ids = {s["id"] for s in sources if s.get("loose_filter")}
     # T4 search cards intentionally have no episode list. Never merge them by name.
     remote = [inj.brief_of(t) for t in titles if t.locator.get("kind") == "t4"
+              and not catalogmod._is_adult_category(t.type_name)
               and not catalogmod.is_redline(t.title, t.remarks)
               and (t.provider in loose_ids or not config.is_junk(t.title, t.remarks))]
     titles = [t for t in titles if t.locator.get("kind") != "t4"]
@@ -1625,6 +1754,8 @@ async def __aggregate_briefs_inner(keyword, maxn, fast_only, soft_timeout,
                 continue
         except Exception:
             pass
+        if catalogmod._is_adult_category(t.type_name):
+            continue
         if t.provider not in loose_ids and config.is_junk(t.title, t.remarks):
             continue
         playable = [e for line in t.sources.values() for e in line
@@ -2114,8 +2245,11 @@ async def mediadb_list(request: Request):
         # 3) 单源独立媒体库（用户在管理页为某个源勾选“作为独立媒体库”）
         for s in standalone_sources_active():
             scope = s["id"]
-            if not catalog.standalone_available(scope):
-                continue
+            # 独立库是用户显式启用的长期配置，不能因重启/一次路由探测失败
+            # 就隐藏整张卡片。路由未就绪时仍显示库，后台重建后补内容/海报。
+            if not catalog.standalone_available(scope) and \
+                    catalog.routes_stale() and not catalog._refreshing:
+                asyncio.create_task(catalog.refresh_routes(config.enabled_sources()))
             ps: list[str] = []
             # 同样只用缓存海报，不联网；后台预热会逐步填充海报
             try:
@@ -2538,6 +2672,28 @@ def _vod_pansou_card(brief: dict, index: int, parent: str) -> dict | None:
     return None
 
 
+# PanSou 虚拟手动线不在 store：其 media/video guid 是 ep_media_guid 哈希，既不带
+# line-item 前缀、也无法被 store.resolve_media_guid 反查。若不登记反查映射，
+# play/play、media/range、preset/main 拿到该 guid 会一律透传官方（invalid sign），
+# 网盘「搜索→转存→原画」触发链整条不启动（表现为点网盘卡无任何反应）。
+# 这里登记 guid→(og,index)，_fixed_media_target 据此还原网盘手动线目标。
+# lite 构建 _pansou_available() 恒 False，登记为空操作，绝不出现网盘线。
+_PANSOU_MEDIA_MAP: dict[str, tuple] = {}
+
+
+def _pansou_register_media(og: str, index: int = 0) -> None:
+    try:
+        if not og or not _pansou_available():
+            return
+        idx = int(index or 0)
+        eg = episode_guid(og, "", idx)
+        ref = (og, idx)
+        _PANSOU_MEDIA_MAP[ep_media_guid(eg, PANSOU_LINE)] = ref
+        _PANSOU_MEDIA_MAP[ep_video_guid(eg, PANSOU_LINE)] = ref
+    except Exception:  # noqa: BLE001  登记失败不得影响卡片/播放信息返回
+        pass
+
+
 def _fixed_media_target(mg: str, request: Request | None = None) -> dict | None:
     """线路卡/季卡 guid -> 固定线路播放目标；不进入任何自动选优。
 
@@ -2550,7 +2706,16 @@ def _fixed_media_target(mg: str, request: Request | None = None) -> dict | None:
             og, line, _season_no = season_parsed
             parsed = (og, line, 0)
     if not parsed:
-        return None
+        # 网盘/小雅虚拟线的 media/video guid 是哈希：用登记的反查映射还原 (og,index)。
+        ref = _PANSOU_MEDIA_MAP.get(mg)
+        if ref:
+            parsed = (ref[0], PANSOU_LINE, ref[1])
+        else:
+            ref = _XIAOYA_MEDIA_MAP.get(mg)
+            if ref:
+                parsed = (ref[0], XIAOYA_LINE, ref[1])
+            else:
+                return None
     og, line, index = parsed
     if request is not None:
         try:
@@ -2560,9 +2725,13 @@ def _fixed_media_target(mg: str, request: Request | None = None) -> dict | None:
     brief = store.get_title_by_guid(og)
     if not brief:
         return None
-    # PanSou 网盘高清是虚拟手动线（不在 store），构造其专用 target，不解析、不测速。
+    # PanSou/小雅是虚拟手动线（不在 store），构造专用 target，不解析、不测速。
     if _is_pansou_line_name(line):
         target = _pansou_manual_target(index)
+    elif _is_xiaoya_line_name(line):
+        if not _xiaoya_available():
+            return None
+        target = _xiaoya_manual_target(og, index)
     else:
         target = store.resolve_episode(og, line, index)
         if not target:
@@ -2573,8 +2742,8 @@ def _fixed_media_target(mg: str, request: Request | None = None) -> dict | None:
                 kind="episode" if is_tv else "title", _fixed_line=True)
 
 
-def _vod_folder_detail(guid: str, client) -> JSONResponse | None:
-    """仅专用文件夹 guid 返回目录；原影片详情与播放身份保持不变。"""
+def _vod_folder_detail_data(guid: str) -> dict | None:
+    """构造二级线路文件夹的 Directory 详情对象（不含响应包装）。"""
     og = _parse_line_folder_guid(guid)
     if not og:
         return None
@@ -2588,6 +2757,12 @@ def _vod_folder_detail(guid: str, client) -> JSONResponse | None:
         row = chart_card(item)
     row["guid"] = _line_folder_guid(og)
     row = _vod_directory_card(row)
+    # chart_card 的 genres 是豆瓣文字标签（如“律政/连续上榜”），而原生详情与
+    # play/info 的 genres 契约是数字类型 ID 列表。冷片首次进入若原样下发，严格
+    # 客户端会在绑定完成前就解析失败；绑定后 detail_item 又变回 []，形成“首次
+    # 失败、刷新就好”的假象。folder 目录没有官方类型 ID，统一使用合法空列表。
+    row["genres"] = [g for g in (row.get("genres") or [])
+                     if isinstance(g, int) and not isinstance(g, bool)]
     # Directory 卡同样走列表模型，缺 video_guid/poster/path 等会导致 TV/盒子整库
     # “加载失败”、iOS 不渲染（见 inject.search_item 注释）。detail_item/chart_card
     # 不含这些列表字段，这里按 search_item 合规形状补齐。
@@ -2602,8 +2777,83 @@ def _vod_folder_detail(guid: str, client) -> JSONResponse | None:
     row.setdefault("file_name", "")
     row.setdefault("ts", 0)
     row.setdefault("watched", 0)
+    return row
+
+
+def _vod_folder_detail(guid: str, client) -> JSONResponse | None:
+    """仅专用文件夹 guid 返回目录；原影片详情与播放身份保持不变。"""
+    row = _vod_folder_detail_data(guid)
+    if row is None:
+        return None
+    # TV 端详情页「播放」按钮以目录卡本身作为播放身份。目录卡默认
+    # can_play=0 且 play_item_guid 为空，strict 客户端取不到可播身份，会在
+    # play/info + stream/list 均成功之后回查本详情，判定不可播并提示
+    # 「视频文件不存在/已被移动」，全程不发起 play/play。
+    # 这里只对 TV 端把播放身份指向该片续播集；手机端与网页端仍拿到原来的
+    # 目录卡，浏览与选线行为不变。
+    if getattr(client, "is_tv", False):
+        og = _parse_line_folder_guid(guid)
+        brief = store.get_title_by_guid(og) if og else None
+        if brief and inj.is_tv(brief):
+            try:
+                ep_guid = episode_guid(og, "", _vod_resume_index(brief))
+            except Exception:
+                ep_guid = ""
+            if ep_guid:
+                row = dict(row)
+                row["play_item_guid"] = ep_guid
+                row["can_play"] = 1
     return JSONResponse({"code": 0, "msg": "", "data":
                          clientmod.normalize_detail(row, client)})
+
+
+def _vod_folder_play_info(guid: str, client) -> JSONResponse | None:
+    """二级线路文件夹的原生 play/info。
+
+    play/info 与 item 详情不是同一模型：前者必须携带 playback 外层字段和嵌套
+    item，直接返回 Directory 详情会让客户端在进入线路列表前解析失败。
+    """
+    og = _parse_line_folder_guid(guid)
+    row = _vod_folder_detail_data(guid)
+    if not og or row is None:
+        return None
+    # TV 端兜底：部分严格客户端在目录卡上仍用目录 guid 请求 play/info，
+    # 拿到 type=Directory 会判定不可播。这类客户端统一折算成该片续播集的
+    # 原生 play/info，后续 stream/list、play/play 全部走集 guid 的既有链路；
+    # 手机端与网页端保持原有 Directory 返回不变。
+    if getattr(client, "is_tv", False):
+        brief = store.get_title_by_guid(og) or {}
+        if inj.is_tv(brief):
+            ep_guid = ""
+            try:
+                ep_guid = episode_guid(og, "", _vod_resume_index(brief))
+            except Exception:
+                ep_guid = ""
+            ep = store.get_episode(ep_guid) if ep_guid else None
+            if ep is not None:
+                ep_info = inj.episode_play_info(ep)
+                rec = history.get(ep_guid)
+                if rec:
+                    ep_info["ts"] = rec.get("ts", 0)
+                _ensure_resume_duration(ep_info)
+                return JSONResponse({"code": 0, "msg": "", "data":
+                                     clientmod.normalize_detail(ep_info, client)})
+    info = {
+        "grand_guid": "",
+        "guid": guid,
+        "parent_guid": "",
+        "play_config": None,
+        "ts": 0,
+        "type": "Directory",
+        "video_guid": row.get("video_guid") or video_guid(og),
+        "audio_guid": "",
+        "subtitle_guid": "",
+        "media_guid": media_guid(og),
+        "item": row,
+        "direct_link_audio_index": -1,
+    }
+    return JSONResponse({"code": 0, "msg": "", "data":
+                         clientmod.normalize_detail(info, client)})
 
 
 def _vod_line_detail(guid: str, client) -> JSONResponse | None:
@@ -2654,15 +2904,17 @@ def _vod_line_season_detail(guid: str, client) -> JSONResponse | None:
 
 
 # 二级目录绑定等待策略（按用户要求：给足加载时间，宁可在加载画面内等待也不提前返回空）。
-# 实测飞牛客户端可容忍 6s+ 的 item/list（安卓成功请求 P99≈6.3s）；全源搜索中位 ~2s、
-# 最慢 ~3.7s。总等待窗口 8s：快源未命中即在同一请求内继续全源搜索直到命中或耗尽预算。
-_FOLDER_BIND_WAIT = 8.0
+# 实测客户端对 item/list 的等待可容忍很久（真机长轮询 300s 仍不报错、不显示加载失败），
+# 因此把首次绑定等待窗口从 8s 放宽到 25s：冷片进入二级目录时，在客户端「加载中」
+# 画面内完成全网搜索绑定，命中即出线路，避免「等不及就先返回空→显示加载失败」。
+# 快源未命中即在同一请求内继续全源搜索直到命中或耗尽预算，后台兜底继续。
+_FOLDER_BIND_WAIT = 25.0
 _FOLDER_FAST_SOFT = 2.0
 # 快源搜索的硬超时（wait_for 上限）：并发争用时快源可能 1.5s+ 才返回，给 4s 防止
 # 本来能命中的搜索被短超时截断。正常情况下提前返回参数会让它在 ~0.5s 就收手。
 _FOLDER_FAST_HARD = 4.0
 # 详情请求内等待绑定的上限：与列表一致，二者经 _FOLDER_BIND_FUT 单飞共享同一任务。
-_FOLDER_DETAIL_BIND_WAIT = 8.0
+_FOLDER_DETAIL_BIND_WAIT = 25.0
 # 二级目录快源搜索的提前返回参数：最快 CMS 源 ~0.46s 即返回 20 条，达到首屏量
 # （15 条）且过 0.4s 最小等待就提前收手；不满足时继续等满软超时，不会因早退而漏片。
 _FOLDER_EARLY_WAIT = 0.4
@@ -2675,6 +2927,17 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     文件夹打开必须快速返回：已有绑定立即出线路；未绑定只给极短等待，后台单飞继续
     绑定，下一次轮询/重进即可显示完整线路，避免二级菜单卡 8 秒。
     """
+    # 强制刷新指令：body 带 refresh=1/force=1 时清除该 guid 的绑定缓存与在途任务，
+    # 重新触发全网搜索绑定。用于「刷出空白/加载中」时手动强制刷新出资源。
+    _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
+    if _force:
+        try:
+            store._titles.pop(parent, None)
+            store._orig.pop(parent, None)
+            store._rebuild_index()
+            _FOLDER_BIND_FUT.pop(parent, None)
+        except Exception:  # noqa: BLE001
+            pass
     brief = store.get_title_by_guid(parent)
     if not brief:
         # 冷片（榜单 chart 或海量分类 catalog，均可能尚未落库）：进入二级目录即
@@ -2687,6 +2950,10 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     title = (brief or chart_cache.get_guid(parent) or
              catalog.find_brief_by_guid(parent) or {}).get("title", "")
     if not brief:
+        # 未命中：客户端对 item/list 的等待可容忍很久（实测 300s 仍不报错），
+        # 这里返回空列表让客户端继续显示「加载中」并自动重试；后台绑定
+        # （单飞 + 全源兜底）命中后，客户端重试/重进即出真实线路。
+        # 不塞占位卡——can_play=None 会被 TV 严格模型解析为「无数据/加载失败」。
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": title or "线路", "mdb_category": "Movie", "top_dir": "",
             "dir": parent, "total": 0, "list": [], "jump_list": None}})
@@ -2710,6 +2977,10 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
             source_rows[provider] = t
     rows = [_vod_line_card(brief, t["line"], index, parent)
             for t in source_rows.values() if t.get("line")]
+    # 小雅固定手动卡：此处不搜索，点击后的 direct 起播才按片名/年份找资源。
+    if _xiaoya_available():
+        _xiaoya_manual_target(parent, index)  # 登记虚拟 media/video guid 反查
+        rows.append(_vod_line_card(brief, XIAOYA_LINE, index, parent))
     # 网盘高清手动线作为独立来源卡追加在末尾（仅完整版且 PanSou 可用）。
     pansou_card = _vod_pansou_card(brief, index, parent)
     if pansou_card is not None:
@@ -3163,9 +3434,18 @@ async def item_detail(guid: str, request: Request):
         if bound is not None:
             data = inj.detail_item(bound)
             _apply_marks(data)
-            # 用榜单的优质海报/评分/简介覆盖资源站元数据
+            # 用榜单的优质海报/评分/简介覆盖资源站元数据；若 TMDB 已提供真实
+            # 横版 backdrop，则不再用竖版榜单海报覆盖横幅（海报 posters 仍优先榜单）。
+            _has_tmdb_backdrop = False
+            try:
+                import tmdb
+                _tm0 = tmdb.enrich(bound) if tmdb.enabled() else None
+                _has_tmdb_backdrop = bool(_tm0 and _tm0.get("backdrop"))
+            except Exception:
+                pass
             if meta.get("cover"):
-                for k in ("backdrops", "posters"):
+                for k in (("posters",) if _has_tmdb_backdrop
+                          else ("backdrops", "posters")):
                     if data.get(k):
                         data[k] = inj._poster(meta["cover"])
             if meta.get("rating"):
@@ -3226,6 +3506,26 @@ async def item_detail(guid: str, request: Request):
 
 @app.get("/v/api/v1/season/list/{guid}")
 async def season_list_route(guid: str, request: Request):
+    # TVBox 二级线路文件夹（fnmedia-line-folder:...）：它是「按线路聚合」的目录，
+    # 不是原生季。官方后端不认识该 guid，透传会 invalid sign → 客户端「加载失败」。
+    # 本地返回单个合成季卡（原生 CMS 包装形状），让客户端继续用 episode/list 渲染集。
+    if _parse_line_folder_guid(guid):
+        _og = _parse_line_folder_guid(guid)
+        _brief = store.get_title_by_guid(_og)
+        _title = (_brief or chart_cache.get_guid(_og) or
+                  catalog.find_brief_by_guid(_og) or {}).get("title", "")
+        _sg = _line_season_guid(_og, "", 1)
+        rows = [inj._base_item(
+            guid=_sg, type="Season", title="第1季",
+            parent_guid=_line_item_guid(_og, "", 0) if _brief else guid,
+            parent_title=_title, tv_title=_title,
+            ancestor_guid=_line_folder_guid(_og), ancestor_name=_title,
+            ancestor_category="TV" if (_brief and inj.is_tv(_brief)) else "Movie",
+            season_number=1,
+            number_of_episodes=_line_episode_count(_og, "") if _brief else 0,
+            can_play=None, poster="")]
+        return JSONResponse({"code": 0, "msg": "",
+                             "data": clientmod.normalize_cards(rows, _client_of(request))})
     error = await _load_t4_detail(guid, request)
     if error is not None:
         return error
@@ -3323,6 +3623,53 @@ async def stream_list_post(request: Request):
     return await _stream_list_impl(guid, request)
 
 
+def _ios_relay_duration(target: dict | None, brief: dict) -> int:
+    """返回当前实际线路的片长；资料时长只在真实媒体信息不可用时兜底。"""
+    if target:
+        try:
+            j = _RELAY_JOBS.get(_relay_key(target)) or {}
+            if (j.get("duration_source") != "brief"
+                    and float(j.get("duration") or 0) > 0):
+                return int(round(float(j["duration"])))
+            playlist_duration = _relay_duration_fallback(target)
+            if playlist_duration > 0:
+                return playlist_duration
+        except Exception:  # noqa: BLE001
+            pass
+    runtime = (brief or {}).get("runtime")
+    try:
+        return int(float(runtime) * 60) if runtime else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _apply_ios_relay_metadata(sl: dict, brief: dict, target: dict = None):
+    """把 HLS 虚拟流统一描述为 relay 实际交付的 MKV 文件。
+
+    duration 优先取当前 line/index 的真实媒体清单或 relay 探测结果，size 仅用于
+    客户端判可播和稳定 Range 估算，绝不参与时间轴换算。两个 stream 入口必须共用
+    同一 duration/size 规则。
+    """
+    duration = _ios_relay_duration(target, brief)
+    videos = sl.get("video_streams") or []
+    for v in videos:
+        v["wrapper"] = "MKV"
+        if duration:
+            v["duration"] = duration
+        if not v.get("duration"):
+            v["duration"] = 5400
+    estimated_duration = (videos[0].get("duration") if videos else 0) or 5400
+    for f in sl.get("files") or []:
+        file_name = (brief.get("title") or "video").replace("/", "_") + ".mkv"
+        parent = str(f.get("path") or "在线/video.m3u8").rsplit("/", 1)[0]
+        f["file_name"] = file_name
+        # iOS 按 file_stream.path 建缓存/识别实际交付格式；不能只改展示文件名，
+        # 否则 wrapper/file_name 都是 MKV，path 却仍把播放器导向 HLS。
+        f["path"] = parent + "/" + file_name
+        if not f.get("size"):
+            f["size"] = int(estimated_duration * 4_000_000 / 8)
+
+
 async def _stream_list_impl(guid: str, request: Request):
     error = await _load_t4_detail(guid, request)
     if error is not None:
@@ -3339,6 +3686,56 @@ async def _stream_list_impl(guid: str, request: Request):
         else:
             sl = inj.stream_list(brief)
         target = fixed
+        # 所有固定线路的流容器都必须与 _vod_play_info 使用同一组带线路
+        # media/video guid。旧实现仅 PanSou 特判，普通 CMS 仍回基础影片 guid，
+        # 播放器匹配不到当前流时可能把其它质量项（含网盘）误标为当前线路。
+        _p_og = fixed.get("online_guid", "")
+        _p_idx = int(fixed.get("index", 0) or 0)
+        _p_line = fixed.get("line", "")
+        if _is_pansou_line_name(_p_line):
+            # PanSou 是虚拟手动线，需登记哈希 guid 反查以触发搜索/转存。
+            _pansou_register_media(_p_og, _p_idx)
+        _p_eg = fixed.get("ep_guid") or episode_guid(_p_og, "", _p_idx)
+        _p_mg = ep_media_guid(_p_eg, _p_line)
+        _p_vg = ep_video_guid(_p_eg, _p_line)
+        for _f in sl.get("files") or []:
+            _f["guid"] = _p_mg
+        for _v in sl.get("video_streams") or []:
+            _v["guid"] = _p_vg
+            _v["media_guid"] = _p_mg
+        if _is_xiaoya_line_name(_p_line):
+            # 小雅是直连文件（MP4/MKV），绝非 HLS。必须返回直连文件元数据（wrapper MP4、
+            # play_link 指向 /direct），否则播放器按 CMS 的 HLS(.m3u8) 元数据去解析直连
+            # 文件字节，Web/App 均「播放出错」。与分类库 _xlib_stream_payload 同构。
+            _xy_title = brief.get("title", "") or "小雅资源"
+            _xy_fname = _xy_title + ".mp4"
+            _xy_res = "2160p" if ("2160" in _xy_title or "4K" in _xy_title.upper()) else "1080p"
+            _xy_q = urllib.parse.urlencode({"line": _p_line, "index": _p_idx})
+            sl = {
+                "files": [{
+                    "guid": _p_mg, "path": f"网盘/{_xy_fname}", "file_name": _xy_fname,
+                    "size": 0, "timestamp": 0, "type": 1, "sort_num": 0, "can_play": 1,
+                    "play_error": "", "create_time": 0, "update_time": 0,
+                    "parent_fv_guid": "", "progress_thumb_hash_dir": "",
+                }],
+                "video_streams": [{
+                    "media_guid": _p_mg, "title": "", "guid": _p_vg,
+                    "resolution_type": _xy_res, "color_range_type": "SDR",
+                    "codec_name": "hevc", "codec_type": "video", "color_range": "tv",
+                    "profile": "High", "index": 0, "width": 0, "height": 0,
+                    "coded_width": 0, "coded_height": 0, "display_aspect_ratio": "16:9",
+                    "pix_fmt": "yuv420p", "level": "40", "color_space": "",
+                    "color_transfers": "", "color_primaries": "", "duration": 0,
+                    "dv_profile": 0, "refs": 1, "r_frame_rate": "24 fps",
+                    "avg_frame_rate": "24 fps", "bits_per_raw_sample": "8", "bps": 0,
+                    "progressive": 1, "bit_depth": 8, "wrapper": "MP4",
+                    "create_time": 0, "update_time": 0, "rotation": 0, "ext1": 0,
+                    "is_bluray": False,
+                }],
+                "audio_streams": [], "subtitle_streams": [],
+                "play_link": f"{ONLINE_PREFIX}/{_p_mg}/direct?{_xy_q}",
+                "qualities": [], "cloud_storage_info": None,
+            }
     else:
         ep = store.get_episode(guid)
         target = None
@@ -3386,13 +3783,33 @@ async def _stream_list_impl(guid: str, request: Request):
     # 打开详情/线路菜单即后台预热默认线路播放列表（单飞，真正取 main 时并入）。
     # PanSou 是虚拟手动线，只在用户真正播放时才搜索转存，菜单阶段绝不预热。
     if target and not target.get("_pansou_manual") \
-            and not _is_pansou_line_name(target.get("line", "")):
+            and not target.get("_xiaoya_manual") \
+            and not _is_pansou_line_name(target.get("line", "")) \
+            and not _is_xiaoya_line_name(target.get("line", "")):
         try:
             _mg = (sl.get("video_streams") or [{}])[0].get("media_guid")
             if _mg:
                 _warm_playlist(_mg, target, request)
         except Exception:
             pass
+    if target is not None:
+        # 固定线路卡的入参 guid 是页面条目 fnmedia-line-item:...，不是播放
+        # 媒体 guid。play_link 必须与 files/video_streams/play/info 使用同一个
+        # 带线路 media guid，否则 iOS 在 stream 后因身份不匹配而不请求媒体地址。
+        _link_mg = guid
+        if fixed is not None:
+            _link_mg = ((sl.get("video_streams") or [{}])[0].get("media_guid")
+                        or guid)
+        sl["play_link"] = _stream_play_link(target, _link_mg, request)
+        if _client_of(request).kind == clientmod.IOS and _guess_wrapper(target)[1] \
+                and not _is_xiaoya_line_name(target.get("line", "")):
+            # iOS fncache relay：stream/list 与 stream POST 共用同一 MKV 元数据。
+            _tb = store.get_title_by_guid(target.get("online_guid", "")) or {}
+            _apply_ios_relay_metadata(sl, _tb, target)
+            try:
+                asyncio.create_task(_ensure_relay_job(target, request))
+            except Exception:  # noqa: BLE001
+                pass
     return JSONResponse({"code": 0, "msg": "", "data": sl})
 
 
@@ -3604,6 +4021,34 @@ async def favorite_list(request: Request):
     return JSONResponse(ldata)
 
 
+def _ensure_resume_duration(info: dict) -> dict:
+    """防止飞牛起播定位把有效 ts 钳成 0。
+
+    飞牛 Web 起播用 ``e.ts > item.duration ? item.duration : e.ts`` 定位；
+    在线片 item.duration 默认为 0（真实时长在 streamData 就绪后才覆盖），
+    会把任何 ts>0 钳成 0，导致从头播放。这里在 duration=0 且有 ts 时给一个
+    仅用于起播定位的兜底值，真实 video_stream.duration 随后仍会覆盖它。
+    """
+    try:
+        ts = int(float(info.get("ts") or 0))
+        item = info.get("item")
+        if isinstance(item, dict) and ts > 0:
+            dur = int(float(item.get("duration") or 0))
+            if dur <= ts:
+                # 留出余量，避免边界相等仍被判定 ts > duration
+                item["duration"] = ts + 60
+            # Web 读外层 ts；App/TV（Flutter）严格模型读 item.ts / item.watched_ts。
+            # 三处续播点必须一致，否则移动端拿到 item.ts=0 会从头播放。
+            item["ts"] = ts
+            item["watched_ts"] = ts
+            _dur = int(float(item.get("duration") or 0))
+            if _dur > 0:
+                item["runtime"] = max(1, int(_dur / 60))
+    except (TypeError, ValueError):
+        pass
+    return info
+
+
 def _online_play_info(guid: str, request: Request) -> dict | None:
     """对已绑定的在线标题（brief）构造原生播放 info。
 
@@ -3617,11 +4062,33 @@ def _online_play_info(guid: str, request: Request) -> dict | None:
         rec0 = history.get(guid)
         if rec0:
             info["ts"] = rec0.get("ts", 0)
-        return info
+        return _ensure_resume_duration(info)
     brief = store.get_title_by_guid(guid)
+    # store 缓存淘汰兜底：用历史快照重建（续播不再依赖易失的搜索缓存）
+    snap_rec = history.get(guid)
+    if not brief and snap_rec:
+        brief, snap_ep = _history_from_snapshot(snap_rec)
+        if brief is not None:
+            info = (inj.episode_play_info(snap_ep) if snap_ep
+                    else inj.play_info(brief))
+            info["ts"] = snap_rec.get("ts", 0)
+            return _ensure_resume_duration(info)
     if not brief:
         return None
     rec = history.get(guid)
+    # 播放器常以影片级 online_guid 请求，但进度记在各集 guid 下。先找该剧名下
+    # 最近交互的集级记录，用它的快照恢复到具体集与 ts（覆盖 store 剧集结构缺失
+    # 或只有影片级旧记录的情况）。T4 剧集有独立的 resume 语义，跳过此兜底。
+    if brief.get("locator", {}).get("kind") != "t4":
+        latest_ep_rec = history.latest_episode_record(guid)
+        # 最近一集已看完时不能优先停在其结尾；必须落入下面的
+        # resume_episode，由全集历史统一选择下一集并从 0 秒起播。
+        if latest_ep_rec and not history._finished(latest_ep_rec):
+            _sb, _se = _history_from_snapshot(latest_ep_rec)
+            if _se is not None:
+                info = inj.episode_play_info(_se)
+                info["ts"] = latest_ep_rec.get("ts", 0)
+                return _ensure_resume_duration(info)
     if inj.is_tv(brief):
         ep_guids = store.tv_episode_guids(guid, regular_only=True)
         if ep_guids:
@@ -3634,36 +4101,98 @@ def _online_play_info(guid: str, request: Request) -> dict | None:
                 if ep:
                     info = inj.episode_play_info(ep)
                     info["ts"] = resume_ts
-                    return info
+                    return _ensure_resume_duration(info)
     info = inj.play_info(brief)
     if rec:
         info["ts"] = rec.get("ts", 0)
-    return info
+    return _ensure_resume_duration(info)
 
 
-def _vod_play_info(guid: str, client) -> JSONResponse | None:
+def _vod_play_info_from_snapshot(og: str, line: str, index: int,
+                                 client) -> JSONResponse | None:
+    """store 淘汰后，用历史快照为固定线路卡重建 play/info。
+
+    快照按基础集 guid 存了当前集线路；这里尊重请求里显式的 line/index，
+    只借快照里的 brief 元数据与 ts，不回注 store，避免污染完整缓存。
+    """
+    try:
+        eg = episode_guid(og, "", index)
+        # 显式集与历史记录必须严格对应：其他集/影片级快照只能补元数据，
+        # 绝不能把它的 ts 套到本集，否则手动下一集会从上一集结尾起播。
+        same_ep_rec = history.get(eg)
+        rec = same_ep_rec or history.get(og) or history.latest_episode_record(og)
+        if not rec:
+            return None
+        brief, snap_ep = _history_from_snapshot(rec)
+        if not brief or not snap_ep:
+            return None
+        snap_ep = dict(snap_ep)
+        snap_ep["index"] = index
+        snap_ep["episode_number"] = index + 1
+        snap_ep["ep_title"] = f"第{index + 1}集"
+        snap_ep["ep_guid"] = eg
+        snap_ep["season"] = snap_ep.get("season") or 1
+        snap_ep["season_guid"] = season_guid(og, int(snap_ep.get("season") or 1))
+        # 能从快照重建出 snap_ep（带集序号）即按剧集 Episode 处理；不能依赖
+        # is_tv(brief)，因为快照只含当前集线路，_ep_count 会把连载剧误判成电影。
+        if snap_ep.get("index") is not None:
+            info = inj.episode_play_info(snap_ep)
+            info["type"] = "Episode"
+            info["guid"] = eg
+            info["media_guid"] = ep_media_guid(eg, line)
+            info["video_guid"] = ep_video_guid(eg, line)
+            witem = info.get("item") or {}
+            witem["guid"] = _line_item_guid(og, line, index)
+            witem["parent_guid"] = _line_season_guid(
+                og, line, int(snap_ep.get("season") or 1))
+            witem["media_guid"] = ep_media_guid(eg, line)
+            witem["video_guid"] = ep_video_guid(eg, line)
+            info["ts"] = int((same_ep_rec or {}).get("ts", 0) or 0)
+        else:
+            info = inj.play_info(brief)
+            info["media_guid"] = ep_media_guid(og, line)
+            info["video_guid"] = ep_video_guid(og, line)
+            info["ts"] = rec.get("ts", 0)
+        _ensure_resume_duration(info)
+        return JSONResponse({"code": 0, "msg": "", "data":
+                             clientmod.normalize_detail(info, client)})
+    except Exception:
+        _log.info("fixed-line snapshot fallback failed", exc_info=True)
+        return None
+
+
+def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse | None:
     parsed = _parse_line_item_guid(guid)
     if not parsed:
         return None
     og, line, index = parsed
     brief = store.get_title_by_guid(og)
     if not brief:
-        return None
+        return _vod_play_info_from_snapshot(og, line, index, client)
     is_pansou = _is_pansou_line_name(line)
+    is_xiaoya = _is_xiaoya_line_name(line)
+    # 必须尊重请求中显式编码的集 index：线路卡已用 _vod_resume_index 生成默认
+    # 续播卡，而 episode/list 的每一集与原生自动连播的“下一集”都有明确 guid。
+    # 不能再拿 latest_episode_record 覆盖它，否则手动选集和连播都会退回最近观看集。
     if is_pansou:
         # PanSou 虚拟手动线不在 store，用其专用 target，不做普通集解析。
         target = _pansou_manual_target(index)
+        # 登记 media/video guid 反查，使随后 play/play、media/range、preset/main
+        # 能锁定本网盘线（否则透传官方 invalid sign，触发链不启动）。
+        _pansou_register_media(og, index)
+    elif is_xiaoya:
+        target = _xiaoya_manual_target(og, index)
     else:
         target = store.resolve_episode(og, line, index)
         if not target:
-            return None
+            return _vod_play_info_from_snapshot(og, line, index, client)
     is_tv = inj.is_tv(brief)
     eg = episode_guid(og, "", index)
     base_guid = eg if is_tv else og
     if is_tv:
         ep = store.get_episode(eg)
         if not ep:
-            return None
+            return _vod_play_info_from_snapshot(og, line, index, client)
         # 飞牛 Web 只在 play/info 为 Episode 形状（type=Episode、parent 指向季、
         # 带 season/episode 序号）时渲染「选集」入口；TV/detail 形状会被当成独立影片而
         # 不显示选集。故 Web 多集内容复用 episode_play_info 的原生形状（与播放历史入口
@@ -3681,9 +4210,11 @@ def _vod_play_info(guid: str, client) -> JSONResponse | None:
             _witem["parent_guid"] = _line_season_guid(og, line, int(ep.get("season") or 1))
             _witem["media_guid"] = ep_media_guid(eg, line)
             _witem["video_guid"] = ep_video_guid(eg, line)
-            _rec = history.get(eg) or history.get(og)
+            # 显式选集只继承同一集的进度；og 是整部剧的旧记录，不能回退。
+            _rec = history.get(eg)
             if _rec:
                 info["ts"] = _rec.get("ts", 0)
+            _ensure_resume_duration(info)
             return JSONResponse({"code": 0, "msg": "", "data":
                                  clientmod.normalize_detail(info, client)})
         info = inj.episode_play_info(ep)
@@ -3720,6 +4251,20 @@ def _vod_play_info(guid: str, client) -> JSONResponse | None:
     rec = history.get(base_guid)
     if rec:
         info["ts"] = rec.get("ts", 0)
+    _ensure_resume_duration(info)
+    # App/TV（Flutter 严格模型）起播定位读 item.watched_ts / runtime，而 Web 读
+    # 外层 ts。TV 模型若只给外层 ts、item.watched_ts=0/runtime=0，移动端会从头播。
+    # 这里把同一份续播点与时长同步到移动端字段，单位与 Web 保持秒/分钟一致。
+    _resume_ts = int(info.get("ts") or 0)
+    if _resume_ts > 0:
+        item["watched_ts"] = _resume_ts
+        item["ts"] = _resume_ts
+        _item_dur = int(float(item.get("duration") or 0))
+        if _item_dur > 0:
+            item["runtime"] = max(1, int(_item_dur / 60))
+    if request is not None:
+        # 社区新版：播放页一打开就启动当前线单飞；函数自身限制为 iOS/HLS。
+        _ios_prepare_playlist(ep_media_guid(eg, line), target, request)
     return JSONResponse({"code": 0, "msg": "", "data":
                          clientmod.normalize_detail(info, client)})
 
@@ -3730,8 +4275,15 @@ async def play_info(request: Request):
     body = json.loads(await request.body() or b"{}")
     guid = body.get("item_guid", "")
     client = _client_of(request)
+    # TVBox 二级线路文件夹（fnmedia-line-folder:...）：play/info 对该目录 guid
+    # 官方后端不认识（透传 invalid sign → 客户端「加载失败」）。本地返回原生
+    # play/info 外层结构（含嵌套 item），不能只返回 item 详情对象。
+    if _parse_line_folder_guid(guid):
+        _fd = _vod_folder_play_info(guid, client)
+        if _fd is not None:
+            return _fd
     if _parse_line_item_guid(guid):
-        fixed_info = _vod_play_info(guid, client)
+        fixed_info = _vod_play_info(guid, client, request)
         if fixed_info is not None:
             return fixed_info
     error = await _load_t4_detail(guid, request)
@@ -3740,8 +4292,20 @@ async def play_info(request: Request):
 
 
     def _prewarm_from_info(info: dict):
-        """v0.2.42 按需模式：详情页不触发后台预热。"""
-        return None
+        """仅 iOS 当前线按需预热；Web/TV 仍保持 v0.2.42 的详情页零预热。"""
+        if client.kind != clientmod.IOS:
+            return
+        try:
+            mg = str(info.get("media_guid") or "")
+            target = _pick_episode(mg, request) if mg else None
+            if target:
+                _ios_prepare_playlist(mg, target, request)
+                # iOS 走 MKV relay：详情页即启动 ffmpeg remux，把转封装等待前移到
+                # 用户浏览详情阶段，掩盖首次 Range 的起播延迟（单飞，不重复启动）。
+                if _guess_wrapper(target)[1]:
+                    asyncio.create_task(_ensure_relay_job(target, request))
+        except Exception:
+            _log.debug("iOS play/info relay prewarm failed", exc_info=True)
 
     ep = store.get_episode(guid)
     rec = history.get(guid)
@@ -3750,6 +4314,7 @@ async def play_info(request: Request):
         if rec:
             info["ts"] = rec.get("ts", 0)
         _prewarm_from_info(info)
+        _ensure_resume_duration(info)
         return JSONResponse({"code": 0, "msg": "",
                              "data": clientmod.normalize_detail(info, client)})
     brief = store.get_title_by_guid(guid)
@@ -3805,6 +4370,53 @@ async def play_info(request: Request):
                          "data": clientmod.normalize_detail(info, client)})
 
 
+@app.post("/v/api/v1/play/setConfigByItem")
+async def play_set_config_by_item(request: Request):
+    """飞牛原生跳片头/片尾配置；同时接受通用 opening/middle/ending 标记。
+
+    body 直接是配置对象（不是 {data:{...}} 包装），与官方 Web 调用一致。
+    线路季 guid 先归一化为基础季身份，保证换线后仍共享同一份标记。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    guid = _normalize_history_guid(str(body.get("guid") or body.get("parent_guid") or ""))
+    if not guid:
+        return JSONResponse({"code": 400, "msg": "缺少 guid", "data": None},
+                            status_code=400)
+    import skip_marks as _sm
+    try:
+        _sm.set_mark(guid, body)
+    except ValueError as exc:
+        return JSONResponse({"code": 400, "msg": str(exc), "data": None},
+                            status_code=400)
+    return JSONResponse({"code": 0, "msg": "", "data": {
+        "guid": guid, "play_config": _sm.play_config(guid)}})
+
+
+@app.get("/v/api/ext/skip-marks")
+async def ext_skip_marks_get(request: Request):
+    import skip_marks as _sm
+    guid = _normalize_history_guid(request.query_params.get("guid") or "")
+    if not guid:
+        return JSONResponse({"code": 400, "msg": "缺少 guid", "data": None},
+                            status_code=400)
+    return JSONResponse({"code": 0, "msg": "", "data": {
+        "guid": guid, "mark": _sm.get(guid), "play_config": _sm.play_config(guid)}})
+
+
+@app.delete("/v/api/ext/skip-marks")
+async def ext_skip_marks_delete(request: Request):
+    import skip_marks as _sm
+    guid = _normalize_history_guid(request.query_params.get("guid") or "")
+    if not guid:
+        return JSONResponse({"code": 400, "msg": "缺少 guid", "data": None},
+                            status_code=400)
+    _sm.delete(guid)
+    return JSONResponse({"code": 0, "msg": "", "data": True})
+
+
 def _line_choices(target: dict, *, include_pansou: bool = True) -> list[dict]:
     """该播放目标可切换的线路：按资源站去重（同一站直链优先于 share 页），
     当前播放线路排第一；T4 保持稳定菜单顺序，防止切线后序号漂移。
@@ -3844,6 +4456,13 @@ def _line_choices(target: dict, *, include_pansou: bool = True) -> list[dict]:
         except Exception:
             _idx = 0
         out.append({**_pansou_manual_target(_idx), "label": PANSOU_LABEL})
+    # 固定小雅卡的播放页保留当前线高亮。普通自动播放菜单不注入该虚拟线，
+    # 避免 App 跨片残留码率把它当默认；统一从二级线路墙明确点选。
+    if include_pansou and _xiaoya_available() and target.get("online_guid") \
+            and _is_xiaoya_line_name(target.get("line", "")):
+        out.append({**_xiaoya_manual_target(
+            target["online_guid"], int(target.get("index", 0) or 0)),
+            "label": XIAOYA_LABEL})
     # 保持当前线路第一
     out.sort(key=lambda t: t["line"] != cur)
     return out
@@ -4032,6 +4651,7 @@ async def stream_post(request: Request):
                   len(qualities), len(sl["audio_streams"]),
                   int((time.monotonic() - started) * 1000))
         return JSONResponse({"code": 0, "msg": "", "data": data})
+    playlist_meta = await _ios_stream_playlist_meta(mg, target, request)
     if target.get("kind") == "episode":
         sl = inj.episode_stream_list(target)
     else:
@@ -4039,6 +4659,40 @@ async def stream_post(request: Request):
         sl = inj.stream_list(brief)
     f = sl["files"][0]
     v = sl["video_streams"][0]
+    if playlist_meta.get("duration"):
+        v["duration"] = playlist_meta["duration"]
+    # stream 回传的 media/video guid 必须与 play/info（及请求 mg）一致，否则 iOS
+    # 检测到流 guid 与 play/info 不匹配就不发起 media/range 取流（一直加载不出画）。
+    f["guid"] = mg
+    v["media_guid"] = mg
+    _eg = target.get("ep_guid")
+    # 固定线路电影的 ep_guid 为空，但 play/info 同样使用 episode_guid(og, "", index)
+    # 派生带线路 media/video guid。不能只对剧集识别线路 media_guid，否则电影在
+    # stream 阶段退化成基础 video_guid，iOS 会因与 play/info 不匹配而停取流。
+    _line_eg = _eg or episode_guid(target["online_guid"], "",
+                                   int(target.get("index", 0) or 0))
+    if mg == ep_media_guid(_line_eg, target["line"]):
+        v["guid"] = ep_video_guid(_line_eg, target["line"])
+    elif _eg:
+        v["guid"] = ep_video_guid(_eg, "")
+    else:
+        v["guid"] = video_guid(target["online_guid"])
+    if _is_xiaoya_line_name(target.get("line", "")):
+        # 小雅是直连文件，stream 元数据必须 MP4（非 HLS），与 play_link /direct 一致。
+        _t = (store.get_title_by_guid(target["online_guid"]) or {}).get("title", "") or "小雅资源"
+        v["wrapper"] = "MP4"
+        v["codec_name"] = "hevc"
+        f["file_name"] = _t + ".mp4"
+        f["path"] = "网盘/" + _t + ".mp4"
+    elif _client_of(request).kind == clientmod.IOS and _guess_wrapper(target)[1]:
+        # iOS HLS(fncache) 零分片坏路径 → 渐进式 MKV relay。镜像本地契约：
+        # wrapper MKV + 非零 duration/size + .mkv path；预热 remux 掩盖起播延迟。
+        _b = store.get_title_by_guid(target["online_guid"]) or {}
+        _apply_ios_relay_metadata(sl, _b, target)
+        try:
+            asyncio.create_task(_ensure_relay_job(target, request))
+        except Exception:  # noqa: BLE001
+            pass
     quals = _qualities(target)
     if quals:
         # 高亮必须与【实际播放线路 target.line】一致，不能盲目标第一条，
@@ -4057,7 +4711,8 @@ async def stream_post(request: Request):
     return JSONResponse({"code": 0, "msg": "", "data": {
         "file_stream": f, "video_stream": v,
         "audio_streams": [], "subtitle_streams": [],
-        "qualities": quals, "cloud_storage_info": None}})
+        "qualities": quals, "cloud_storage_info": None,
+        "play_link": _stream_play_link(target, mg, request)}})
 
 
 @app.api_route("/v/api/v1/media/range/{mg}", methods=["GET", "HEAD"])
@@ -4076,8 +4731,14 @@ async def media_range(mg: str, request: Request):
         _dead = _CHART_FAIL_LEVEL.get(chart_g) == "dead"
         if not _dead or _chart_cooldown_left(chart_g) <= 0:
             start_resolve_chart(chart_g)
-        return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/preset.m3u8?index=0",
-                                status_code=302)
+        # iOS 1.13 不跟随 master variant：准备中的榜单片也直接交给 main 的
+        # phwait 占位媒体清单，由既有短分片轮询等待绑定完成。
+        params = {"index": "0"}
+        if _client_of(request).kind == clientmod.IOS:
+            params.update({"from": "mr", "phwait": "1"})
+        return RedirectResponse(
+            f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{urllib.parse.urlencode(params)}",
+            status_code=302)
     if not target:
         # 本地真实媒体字节（Flutter 原生播放器 Range 请求）：必须流式透传，
         # 不能整包缓冲几 GB 的影片，否则打满内存/swap 拖死整机。
@@ -4120,15 +4781,467 @@ async def media_range(mg: str, request: Request):
                 _warm_playlist(mg, target, request)
         except Exception:
             pass
+        # iOS 1.13 的 HLS(fncache) 是零分片坏路径（issue#98 官方已知）；真机唯一
+        # 验证可播的是渐进式文件，故 iOS+HLS 302 到 /relay（ffmpeg remux MKV，
+        # 文件式 Range 可 seek）。Web/TV 仍 preset master 选线菜单。
+        if _client_of(request).kind == clientmod.IOS:
+            return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/relay?{q}",
+                                    status_code=302)
         return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{q}",
                                 status_code=302)
     return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/direct?{q}", status_code=302)
+
+
+_RELAY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "relay")
+_RELAY_JOBS: dict = {}
+_RELAY_LOCK = asyncio.Lock()
+_RELAY_MAX_JOBS = 3
+_RELAY_TTL = 120.0
+_RELAY_RANGE_MAX = 4 * 1024 * 1024  # 单次同步读取上限，避免开放区间吃光内存。
+
+
+def _relay_key(target: dict) -> str:
+    raw = f"{target.get('online_guid')}|{target.get('line')}|{target.get('index')}"
+    return hashlib.md5(raw.encode()).hexdigest()
+
+
+def _relay_kill(j: dict):
+    p = j.get("proc")
+    if p is not None and p.returncode is None:
+        try:
+            p.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _relay_drop(key: str):
+    j = _RELAY_JOBS.pop(key, None)
+    if not j:
+        return
+    _relay_kill(j)
+    try:
+        os.remove(j["path"])
+    except OSError:
+        pass
+
+
+def _relay_cleanup():
+    now = time.time()
+    for k, j in list(_RELAY_JOBS.items()):
+        # TTL 从最后一次取流算起；尚未关闭的连续响应必须继续持有任务，不能按
+        # ffmpeg 创建时间强杀，否则长播/暂停后恢复会突然删文件或重新下载。
+        if j.get("active", 0) > 0 or now - j["ts"] <= _RELAY_TTL:
+            continue
+        _relay_drop(k)
+
+
+def _relay_reuse(key: str):
+    """在 _RELAY_LOCK 内复用健康任务；失败任务立即删除以便重建。"""
+    j = _RELAY_JOBS.get(key)
+    if j is None:
+        return None
+    rc = j["proc"].returncode
+    if rc is None or (rc == 0 and time.time() - j["ts"] < _RELAY_TTL):
+        j["ts"] = time.time()
+        return j
+    _relay_drop(key)
+    return None
+
+
+def _relay_input_args(target: dict) -> list[str]:
+    """ffmpeg/ffprobe 共用输入 UA/鉴权头。
+
+    普通 CMS 延续真机验证过的“不额外带 Referer”策略；需解析/专有源显式声明的
+    Referer 则是播放契约的一部分，必须与 Cookie/Authorization 一起传到分片和密钥。
+    """
+    raw = target.get("headers") or {}
+    headers = {str(k).lower(): str(v) for k, v in raw.items()}
+    ua = headers.get("user-agent") or "Mozilla/5.0"
+    args = ["-user_agent", ua.replace("\r", " ").replace("\n", " ")]
+    full = bool(target.get("_relay_full_headers") or target.get("xsrc")
+                or any(target.get(k) for k in ("catvod", "drpy", "guard", "spider_src")))
+    names = ["cookie", "origin", "authorization"] + (["referer"] if full else [])
+    labels = {"cookie": "Cookie", "origin": "Origin",
+              "authorization": "Authorization", "referer": "Referer"}
+    lines = []
+    for name in names:
+        value = headers.get(name, "")
+        if value:
+            value = value.replace("\r", " ").replace("\n", " ")
+            lines.append(f"{labels[name]}: {value}\r\n")
+    if lines:
+        args += ["-headers", "".join(lines)]
+    return args
+
+
+def _ebml_next(buf: bytes, offset: int, limit: int):
+    """读取一个 EBML 元素边界；未知大小只允许由调用方限定在已知父元素内。"""
+    start = offset
+    if offset >= limit:
+        return None
+    first = buf[offset]
+    mask, id_len = 0x80, 1
+    while id_len <= 4 and not (first & mask):
+        mask >>= 1
+        id_len += 1
+    if id_len > 4 or offset + id_len >= limit:
+        return None
+    element_id = int.from_bytes(buf[offset:offset + id_len], "big")
+    offset += id_len
+    first = buf[offset]
+    mask, size_len = 0x80, 1
+    while size_len <= 8 and not (first & mask):
+        mask >>= 1
+        size_len += 1
+    if size_len > 8 or offset + size_len > limit:
+        return None
+    size = first & (mask - 1)
+    for value in buf[offset + 1:offset + size_len]:
+        size = (size << 8) | value
+    data_start = offset + size_len
+    end = limit if size == (1 << (7 * size_len)) - 1 else data_start + size
+    if end > limit:
+        return None
+    return element_id, start, data_start, end
+
+
+def _mkv_write_duration(path: str, seconds: float) -> bool:
+    """在 ffmpeg 预留的 Info/Void 中原位写入 Duration，绝不改变文件长度。
+
+    ffmpeg 通常只在 remux 完成时把 11 字节 Void 改为 Duration。只接受严格的
+    Segment→Info 结构、8 字节 double 和恰好等长的 Void；任何不兼容都安全跳过。
+    """
+    try:
+        seconds = float(seconds)
+        if not math.isfinite(seconds) or seconds <= 0:
+            return False
+        with open(path, "rb") as src:
+            buf = src.read(1024 * 1024)
+        limit = len(buf)
+        offset, segment = 0, None
+        while offset < limit:
+            element = _ebml_next(buf, offset, limit)
+            if element is None:
+                return False
+            eid, _start, data_start, end = element
+            if eid == 0x18538067:  # Segment
+                segment = (data_start, end)
+                break
+            offset = end
+        if segment is None:
+            return False
+        offset, segment_end = segment
+        info = None
+        while offset < segment_end:
+            element = _ebml_next(buf, offset, segment_end)
+            if element is None:
+                return False
+            eid, _start, data_start, end = element
+            if eid == 0x1549A966:  # Info
+                info = (data_start, end)
+                break
+            if eid == 0x1F43B675:  # Cluster：Info 已不会再出现
+                return False
+            offset = end
+        if info is None:
+            return False
+        offset, info_end = info
+        scale, duration_element, void_element = 1_000_000, None, None
+        while offset < info_end:
+            element = _ebml_next(buf, offset, info_end)
+            if element is None:
+                return False
+            eid, start, data_start, end = element
+            if eid == 0x2AD7B1 and 0 < end - data_start <= 8:  # TimecodeScale
+                scale = int.from_bytes(buf[data_start:end], "big")
+            elif eid == 0x4489 and end - data_start == 8:  # Duration
+                duration_element = element
+            elif eid == 0xEC and end - start == 11:  # ffmpeg 的 Duration 占位 Void
+                void_element = element
+            offset = end
+        if scale <= 0:
+            return False
+        ticks = seconds * 1_000_000_000 / scale
+        if not math.isfinite(ticks) or ticks <= 0:
+            return False
+        payload = struct.pack(">d", ticks)
+        if duration_element is not None:
+            _eid, _start, data_start, end = duration_element
+            current = struct.unpack(">d", buf[data_start:end])[0]
+            if math.isfinite(current) and current > 0:
+                return True
+            write_at, old, new = data_start, buf[data_start:end], payload
+        elif void_element is not None:
+            _eid, start, _data_start, end = void_element
+            write_at, old = start, buf[start:end]
+            new = b"\x44\x89\x88" + payload
+        else:
+            return False
+        with open(path, "r+b", buffering=0) as out:
+            out.seek(write_at)
+            if out.read(len(old)) != old:
+                return False
+            out.seek(write_at)
+            return out.write(new) == len(new)
+    except (OSError, OverflowError, ValueError, struct.error):
+        return False
+
+
+def _relay_write_duration(j: dict):
+    if (j.get("duration_header") or j["proc"].returncode is not None
+            or float(j.get("duration") or 0) <= 0):
+        return
+    if _mkv_write_duration(j["path"], j["duration"]):
+        j["duration_header"] = True
+
+
+async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
+    """单飞启动/复用 ffmpeg remux 到临时 MKV，供文件式 Range 服务。"""
+    key = _relay_key(target)
+    needs_resolve = any(target.get(k) for k in
+                        ("resolve", "redirect", "xsrc", "catvod", "drpy", "guard", "spider_src"))
+    if request is not None and needs_resolve:
+        # 每个 Range 都会经过这里：健康任务直接复用，不能重复解析分享页/专有源。
+        async with _RELAY_LOCK:
+            _relay_cleanup()
+            j = _relay_reuse(key)
+            if j is not None:
+                return j
+        # 只在真正需要解析的后台任务里联网；普通 CMS 直链没有额外起播探测。
+        target = dict(target, _relay_full_headers=True)
+        target = await _resolve_if_needed(target, request) or target
+    if not target.get("url"):
+        raise ValueError("relay 未解析出媒体地址")
+    # stream/list、stream、play/play 会连续预热同一目标；锁内二次检查，避免多个
+    # 调用都在登记任务前 await spawn，进而重复启动 ffmpeg 写同一路径。
+    async with _RELAY_LOCK:
+        _relay_cleanup()
+        j = _relay_reuse(key)
+        if j is not None:
+            return j
+        while len(_RELAY_JOBS) >= _RELAY_MAX_JOBS:
+            # 优先淘汰空闲且最久未使用的任务；只有全部活跃才淘汰最旧活跃任务。
+            ok = min(_RELAY_JOBS,
+                     key=lambda k: (_RELAY_JOBS[k].get("active", 0) > 0,
+                                    _RELAY_JOBS[k]["ts"]))
+            _relay_drop(ok)
+        os.makedirs(_RELAY_DIR, exist_ok=True)
+        path = os.path.join(_RELAY_DIR, key + ".mkv")
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+               "-probesize", "2000000", "-analyzeduration", "2000000"]
+        # 官方本地播放契约：MKV + application/octet-stream + File-Size + 数字Content-Range，
+        # iOS 可直接播 MKV（本地库实证），无需 MP4/faststart。remux 为 matroska。
+        # -y 覆盖服务重启后留下的同 key 文件，避免 ffmpeg 等待交互而直接退出。
+        cmd += _relay_input_args(target)
+        cmd += ["-i", target["url"], "-c", "copy", "-f", "matroska", path]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL)
+        cached_duration = _relay_duration_fallback(target)
+        j = {"proc": proc, "path": path, "ts": time.time(),
+             "duration": cached_duration,
+             "duration_source": "playlist" if cached_duration else "",
+             "size_est": int(cached_duration * 4_000_000 / 8),
+             "duration_header": False, "active": 0}
+        _RELAY_JOBS[key] = j
+        try:
+            asyncio.create_task(_relay_probe_meta(j, target))
+        except Exception:  # noqa: BLE001
+            pass
+        return j
+
+
+def _relay_duration_fallback(target: dict) -> int:
+    """从已缓存清单的 EXTINF 求和得时长（无网络、快），ffprobe 不可靠时的兜底。"""
+    try:
+        hit = _PLAYLIST_CACHE.get(_playlist_cache_key(target))
+        body = hit[1] if hit else None
+        if body and isinstance(body, str):
+            return int(sum(float(x) for x in
+                           re.findall(r"#EXTINF:([\d.]+)", body)))
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+async def _relay_probe_meta(j: dict, target: dict):
+    """探测真实时长；HLS 清单的 format.bit_rate 不是媒体码率，绝不用于估算。"""
+    p = None
+    try:
+        p = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", *_relay_input_args(target),
+            "-show_entries", "format=duration,bit_rate", "-of", "json",
+            "-i", target["url"],
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(p.communicate(), 15)
+        d = (json.loads(out) or {}).get("format", {})
+        dur = float(d.get("duration") or 0)
+        if dur > 0:
+            duration = int(round(dur))
+            j["duration"] = duration
+            j["duration_source"] = "ffprobe"
+            j["size_est"] = int(duration * 4_000_000 / 8)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        # wait_for 超时只取消 communicate，不会自动结束 ffprobe；必须主动 kill。
+        if p is not None and p.returncode is None:
+            try:
+                p.kill()
+            except Exception:  # noqa: BLE001
+                pass
+    if not j.get("duration"):
+        fb = _relay_duration_fallback(target)
+        if fb > 0:
+            j["duration"] = fb
+            j["duration_source"] = "playlist"
+            j["size_est"] = int(fb * 4_000_000 / 8)
+
+
+async def _relay_wait_size(j: dict, n: int, timeout: float) -> int:
+    loop = asyncio.get_event_loop()
+    end = loop.time() + timeout
+    while loop.time() < end:
+        try:
+            sz = os.path.getsize(j["path"])
+        except OSError:
+            sz = 0
+        if sz >= 4096:
+            _relay_write_duration(j)
+        if sz >= n or j["proc"].returncode is not None:
+            return sz
+        await asyncio.sleep(0.15)
+    try:
+        return os.path.getsize(j["path"])
+    except OSError:
+        return 0
+
+
+async def _relay_wait_done(j: dict, timeout: float) -> bool:
+    loop = asyncio.get_event_loop()
+    end = loop.time() + timeout
+    while loop.time() < end:
+        if j["proc"].returncode is not None:
+            return True
+        await asyncio.sleep(0.3)
+    return j["proc"].returncode is not None
+
+
+@app.get(f"{ONLINE_PREFIX}/{{mg}}/relay")
+async def ios_relay(mg: str, request: Request):
+    """iOS 1.13 fncache：文件式可 seek relay。ffmpeg remux HLS→临时 MKV，以
+    Content-Length/Range 服务，支持进度/续播/拖动；预热掩盖起播延迟。仅 iOS。"""
+    # 与 main/preset 共用选线：play/play 写入 URL 的显式 line 必须覆盖默认线，
+    # 固定线路 guid 仍由 _pick_episode 优先解析，不在这里重新竞速。
+    target = _pick_episode(mg, request)
+    if not target or not target.get("url"):
+        return Response("线路未就绪", status_code=404,
+                        headers={"Cache-Control": "no-store"})
+    try:
+        j = await _ensure_relay_job(target, request)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("ios relay spawn failed: %r", exc)
+        return Response("relay 不可用", status_code=502)
+    path = j["path"]
+    H = {"Accept-Ranges": "bytes", "Cache-Control": "no-store",
+         "Access-Control-Allow-Origin": "*"}
+    rng = request.headers.get("range")
+    # 优先用 ffprobe 估算保持稳定进度；实际字节超过估值后必须上调，绝不可返回
+    # Content-Range: bytes 0-99/50 这类非法响应。ffmpeg 完成后以真实文件大小为准。
+    total_est = j.get("size_est") or 0
+
+    def _total(sz: int, minimum: int = 0) -> int:
+        if j["proc"].returncode is not None:
+            return max(sz, minimum)
+        return max(j.get("size_est") or 0, total_est, sz, minimum)
+
+    def _hdr(total: int):
+        return {**H, "File-Size": str(total)}
+
+    if rng:
+        m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng.strip())
+        if m:
+            s = int(m.group(1))
+            e = int(m.group(2)) if m.group(2) else None
+            if e is not None and e < s:
+                try:
+                    cur = os.path.getsize(path)
+                except OSError:
+                    cur = 0
+                return Response(b"", status_code=416,
+                                headers={**H, "Content-Range": f"bytes */{_total(cur)}"})
+            probe = (s == 0 and (e is None or e <= 1))
+            sz = await _relay_wait_size(j, s + 1, 10 if probe else 60)
+            total_est = j.get("size_est") or total_est
+            rc = j["proc"].returncode
+            if sz <= s:
+                if rc is not None:
+                    if rc != 0:
+                        return Response("relay 转封装失败", status_code=502,
+                                        headers={"Cache-Control": "no-store"})
+                    return Response(b"", status_code=416, media_type="application/octet-stream",
+                                    headers={**_hdr(sz), "Content-Range": f"bytes */{sz}"})
+                if probe:
+                    # 下载尚未产出时只给首探测返回 EBML 魔数，保持 iOS 不起播即 416
+                    # 的兼容行为；其它 Range 必须继续等待或以可重试错误结束。
+                    n = (e + 1) if e is not None else 2
+                    total = max(total_est, sz, n)
+                    return Response(b"\x1a\x45\xdf\xa3"[:n], status_code=206,
+                                    media_type="application/octet-stream",
+                                    headers={**_hdr(total),
+                                             "Content-Range": f"bytes 0-{n-1}/{total}"})
+                return Response("媒体尚未生成到请求位置", status_code=503,
+                                headers={"Cache-Control": "no-store", "Retry-After": "1"})
+            requested_end = e if e is not None else sz - 1
+            end = min(requested_end, sz - 1, s + _RELAY_RANGE_MAX - 1)
+            with open(path, "rb") as f:
+                f.seek(s)
+                data = f.read(end - s + 1)
+            # 读取期间文件仍可能增长；以实际返回区间的末端为总长的最低合法值。
+            if not data:
+                return Response("媒体读取竞态，请重试", status_code=503,
+                                headers={"Cache-Control": "no-store", "Retry-After": "1"})
+            actual_end = s + len(data) - 1
+            total = _total(sz, actual_end + 1)
+            return Response(data, status_code=206,
+                            media_type="application/octet-stream",
+                            headers={**_hdr(total),
+                                     "Content-Range": f"bytes {s}-{actual_end}/{total}"})
+
+    j["active"] = j.get("active", 0) + 1
+
+    async def pump():
+        try:
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if chunk:
+                        # 连续响应也是活动引用，不能只靠创建时间判断 TTL。
+                        j["ts"] = time.time()
+                        yield chunk
+                        continue
+                    if j["proc"].returncode is not None:
+                        break
+                    await asyncio.sleep(0.2)
+        finally:
+            j["active"] = max(0, j.get("active", 1) - 1)
+            j["ts"] = time.time()
+
+    try:
+        current_size = os.path.getsize(path)
+    except OSError:
+        current_size = 0
+    return StreamingResponse(pump(), media_type="application/octet-stream",
+                             headers={**H, "File-Size": str(_total(current_size))})
 
 
 def _guess_wrapper(target: dict) -> tuple[str, bool]:
     """不发起任何网络请求，预判该线路该用 HLS 还是 MP4 包装。
     返回 (wrapper, is_hls)。预判可能失误：main/direct 入口在真正解析后会做
     双向 302 兜底，所以这里宁可默认 HLS（绝大多数资源是 m3u8）。"""
+    # 小雅虚拟占位尚未带文件扩展名，但它始终走原画 direct，不可误入 HLS/preset。
+    if target.get("_xiaoya_manual"):
+        return "MP4", False
     url = (target.get("url") or "")
     path = url.split("?", 1)[0].lower()
     # 裸 mp4 直链（非跳转/解析页）才直接判 MP4
@@ -4137,6 +5250,44 @@ def _guess_wrapper(target: dict) -> tuple[str, bool]:
         return "MP4", False
     # 跳转页 / 分享解析页 / 普通直链默认 HLS；解析后若实为 mp4，main 会 302 到 direct
     return "HLS", True
+
+
+def _absolute_media_url(request: Request, path: str) -> str:
+    """按当前请求或可信反代头生成新 iOS Alamofire 可解析的绝对地址。"""
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    if not host:
+        return path
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    proto = proto.split(",", 1)[0].strip().lower()
+    if proto not in ("http", "https"):
+        proto = request.url.scheme or "http"
+    return f"{proto}://{host}{path}"
+
+
+def _stream_play_link(target: dict, mg: str, request: Request = None) -> str:
+    """新版飞牛 App（1.13+）起播读 stream/play-info 的 play_link，不再调 media/range。
+    iOS HLS 给 /relay（渐进式 MKV）、Web/TV HLS 给 preset.m3u8、直连文件给 /direct；
+    固定线路不带 auto（不竞速）。iOS 与官方 play/play 一样返回相对路径复用当前会话。"""
+    params = {"line": target.get("line", ""), "index": int(target.get("index", 0) or 0)}
+    if not target.get("_fixed_line"):
+        params["auto"] = "1"
+    _w, is_hls = _guess_wrapper(target)
+    _ios = request is not None and _client_of(request).kind == clientmod.IOS
+    q = urllib.parse.urlencode(params)
+    if is_hls and _ios:
+        # iOS 1.13 的 HLS(fncache) 是零分片坏路径（issue#98 官方已知；resolver 能播
+        # 实为 MP4）。真机唯一验证可播的是渐进式文件，故 iOS HLS 走 /relay MKV。
+        ep = "relay?"
+    elif is_hls:
+        ep = "preset.m3u8?"
+    else:
+        ep = "direct?"
+    path = f"{ONLINE_PREFIX}/{mg}/" + ep + q
+    # iOS relay 与官方 play/play 一致返回相对路径，复用 App 当前服务器会话；
+    # 绝对 http://nas.local 地址曾在 fncache 取流前报 HTTP Error。
+    if request is not None and not (is_hls and _ios):
+        return _absolute_media_url(request, path)
+    return path
 
 
 @app.post("/v/api/v1/play/play")
@@ -4181,6 +5332,10 @@ async def play_play(request: Request):
                 _pansou_manual_arm(mg, _t0, _pidx0)
         except Exception:
             pass
+    # 普通菜单不注入小雅；若客户端残留旧码率，固定卡之外一律回落默认线。
+    if chosen_line == XIAOYA_LINE and not base_target.get("_fixed_line") \
+            and not _pansou_is_user_pick(mg):
+        chosen_line = None
     # 网盘线永不作跨片默认：App 会记住上一部选的 bitrate 并带到新视频，而 PanSou
     # 在每部片菜单都存在，导致换新片仍默认网盘。真正手切网盘必先请求
     # preset?line=PanSou（已对该 mg 登记 user_pick）；无此意图的 bitrate 命中一律回落。
@@ -4204,15 +5359,44 @@ async def play_play(request: Request):
         except Exception:
             pass
         _pq = urllib.parse.urlencode({"line": PANSOU_LINE, "index": _pidx})
+        # 转存异步，这里即触发，不再依赖 HLS 占位分片 kick。
+        try:
+            _pansou_manual_kick(mg)
+        except Exception:
+            pass
+        # 封装按客户端区分：
+        # - Web：hls.js 播不了直链 MP4，wrapper=MP4 走 /direct 原生播放。
+        # - iOS/TV/Android：原生播放器可播 HLS，且 HLS 占位→就绪转正链可靠；
+        #   /direct 超时回的 HLS 占位原生 MP4 播放器不跟随（会播放失败），故走
+        #   wrapper=HLS + preset，转存慢时占位等待、就绪自动转正。
+        # 网盘原画（MP4/MKV/H.265）一律按直连视频播放：Web xgplayer 与 iOS/TV 原生
+        # 播放器均支持 HEVC/MKV 解码，wrapper=MP4 + /direct 就绪后 302 原画直链。
+        # 不能走 HLS 管道——HLS 播放器拿到 MKV 直链会报 http error。慢转存由 /direct
+        # 的 retry 重定向兜底（直连播放器不跟 HLS 占位）。
+        _pl = f"{ONLINE_PREFIX}/{mg}/direct?{_pq}"
+        _wr = "MP4"
         return JSONResponse({"code": 0, "msg": "", "data": {
             "audio_guid": "", "audio_index": -1, "hls_time": 6,
             "is_subtitle_external": 0, "media_guid": mg,
-            "play_link": f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{_pq}",
+            "play_link": _pl,
             "subtitle_guid": "", "subtitle_index": -1,
             "subtitle_link": "", "video_guid": body.get("video_guid", vg_for(mg)),
-            "video_index": 0, "wrapper": "HLS",
+            "video_index": 0, "wrapper": _wr,
             "non_fatal_errno": None, "video_encoder": "",
             "not_supported_resolution": "", "supported_highest_resolution": ""}})
+    if chosen_line == XIAOYA_LINE:
+        # 原画 MP4/MKV 走 direct；搜索、剧集定位和签名 /d 均在播放器取流时执行。
+        _xidx = int(base_target.get("index", 0) or 0)
+        _xq = urllib.parse.urlencode({"line": XIAOYA_LINE, "index": _xidx})
+        return JSONResponse({"code": 0, "msg": "", "data": {
+            "audio_guid": "", "audio_index": -1, "hls_time": 6,
+            "is_subtitle_external": 0, "media_guid": mg,
+            "play_link": f"{ONLINE_PREFIX}/{mg}/direct?{_xq}",
+            "subtitle_guid": "", "subtitle_index": -1,
+            "subtitle_link": "", "video_guid": body.get("video_guid", vg_for(mg)),
+            "video_index": 0, "wrapper": "MP4", "non_fatal_errno": None,
+            "video_encoder": "", "not_supported_resolution": "",
+            "supported_highest_resolution": ""}})
     if chosen_line and chosen_line != base_target.get("line"):
         if base_target.get("kind") == "episode" and base_target.get("ep_guid"):
             target = store.get_episode_target(base_target["ep_guid"], chosen_line) or base_target
@@ -4231,13 +5415,23 @@ async def play_play(request: Request):
     # 卡在海报墙像“点了没反应”）。先瞬时返回播放地址让播放器立刻进入加载页转圈，
     # 真正的解析延迟到播放器内部取 main.m3u8 / direct 时再做（那里本就有加载指示）。
     wrapper, is_hls = _guess_wrapper(target)
+    use_ios_relay = is_hls and _client_of(request).kind == clientmod.IOS
     # 固定线路卡等价于用户手动选线：不带 auto=1，禁止被自动选优覆盖。
     params = {"line": target["line"], "index": target["index"]}
     if not target.get("_fixed_line"):
         params["auto"] = "1"
     q = urllib.parse.urlencode(params)
     if is_hls:
-        play_link = f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{q}"
+        if use_ios_relay:
+            # iOS HLS(fncache) 零分片坏路径 → 渐进式 MKV relay（真机唯一可播）。
+            play_link = f"{ONLINE_PREFIX}/{mg}/relay?{q}"
+            # 预热：提前 remux 首段掩盖起播延迟（有界后台任务，TTL 自动清理）。
+            try:
+                asyncio.create_task(_ensure_relay_job(target, request))
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            play_link = f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{q}"
         # 后台立刻预热全部普通线路（含解析 + 播放列表），播放器取 main 时大概率已就绪
         try:
             _tgts = [t for t in store.target_lines(target)[:_PREWARM_MAX]
@@ -4253,17 +5447,18 @@ async def play_play(request: Request):
             pass
     else:
         play_link = f"{ONLINE_PREFIX}/{mg}/direct?{q}"
+    # 官方 iOS play/play 返回相对路径；真机使用绝对 http://nas.local 地址时曾在
+    # fncache 发起 media/range 之前报 HTTP Error。相对路径复用 App 当前服务器会话。
     return JSONResponse({"code": 0, "msg": "", "data": {
         "audio_guid": "", "audio_index": -1, "hls_time": 6,
         "is_subtitle_external": 0, "media_guid": mg,
         "play_link": play_link, "subtitle_guid": "", "subtitle_index": -1,
         "subtitle_link": "", "video_guid": body.get("video_guid", vg_for(mg)),
-        "video_index": 0, "wrapper": wrapper,
+        "video_index": 0, "wrapper": "MKV" if use_ios_relay else wrapper,
         "non_fatal_errno": None, "video_encoder": "",
         "not_supported_resolution": "", "supported_highest_resolution": ""}})
 
 
-@app.get(f"{ONLINE_PREFIX}/{{mg}}/direct")
 def _direct_to_placeholder(mg: str, request: Request) -> RedirectResponse:
     """直链(mp4)取流失败：302 回占位 master，播放器不弹错、线路菜单可手动切换。
     带 ph=1，preset 见此标记直接回占位（不再给同一条坏线，避免重定向环）。"""
@@ -4273,9 +5468,65 @@ def _direct_to_placeholder(mg: str, request: Request) -> RedirectResponse:
         headers={"Cache-Control": "no-store", "X-fnmedia-Placeholder": "1"})
 
 
+async def _await_pansou_target(mg: str, request: Request,
+                               timeout: float = 30.0) -> dict | None:
+    """等待 PanSou 转存就绪，返回可播 target；超时/失败/待登录返回 None。
+
+    网盘原画走 /direct 原生播放（wrapper=MP4），没有 HLS 占位分片 kick，转存
+    已在 play/play 触发；这里兜底确保启动并轮询快照就绪。lite 无网盘线不会走到。"""
+    try:
+        _pansou_manual_kick(mg)
+    except Exception:  # noqa: BLE001
+        pass
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = _pansou_manual_state(mg)
+        if st == "ready":
+            snap = _PANSOU_MAN_SNAP.get(mg)
+            if snap:
+                return dict(snap, index=int(
+                    request.query_params.get("index", 0) or 0))
+            return None
+        if st in ("dead", "need_login"):
+            return None
+        await asyncio.sleep(0.5)
+    return None
+
+
+@app.get(f"{ONLINE_PREFIX}/{{mg}}/direct")
 async def direct_proxy(mg: str, request: Request):
     """mp4 等非 HLS 直链代理：同源、带 Range 支持（播放器 seek）。"""
     failed_g = await _await_pending_chart(mg)
+    # PanSou 虚拟手动线不在 store：等转存就绪。原画 MP4 → 302 原画端点（原生 video
+    # 跟随 302 播放、pan/play 自带 Range）；转码 HLS → 回 preset 走 HLS 管道。
+    _fx_pan = _fixed_media_target(mg, request)
+    if _fx_pan and _fx_pan.get("_pansou_manual"):
+        _pt = await _await_pansou_target(mg, request)
+        if _pt is None:
+            # 慢转存：直连播放器(wrapper=MP4)不跟 HLS 占位，改为带 retry 参数重定向
+            # 回 /direct 继续等，就绪即 302 原画；dead/need_login 或超重试上限才回占位。
+            _retry = int(request.query_params.get("retry", 0) or 0)
+            _st = _pansou_manual_state(mg)
+            if _retry < 5 and _st not in ("dead", "need_login"):
+                _q = urllib.parse.urlencode({
+                    "line": PANSOU_LINE,
+                    "index": int(request.query_params.get("index", 0) or 0),
+                    "retry": _retry + 1})
+                return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/direct?{_q}",
+                                        status_code=302,
+                                        headers={"Cache-Control": "no-store"})
+            return _direct_to_placeholder(mg, request)
+        if _pt.get("m3u8"):
+            _q = urllib.parse.urlencode({"line": PANSOU_LINE,
+                                         "index": _pt.get("index", 0)})
+            return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{_q}",
+                                    status_code=302,
+                                    headers={"Cache-Control": "no-store"})
+        # MP4 原画：阿里/UC 的下载直链是限时签名、免 Cookie，直接 302 到该直链，
+        # 客户端直连网盘 CDN，免 NAS 中转（家宽上传带宽瓶颈）。夸克播放直链需
+        # Cookie、大文件下载受限，回退 /pan/play 由 NAS 注入 Cookie 中转。
+        return RedirectResponse(_pt["url"], status_code=302,
+                                headers={"Cache-Control": "no-store"})
     target = store.resolve_media_guid(mg)
     if not target:
         # 未绑定/无源：302 到占位 master（HLS），保持播放器存活、菜单可切，不报硬错误
@@ -4314,8 +5565,9 @@ async def direct_proxy(mg: str, request: Request):
     if request.headers.get("range"):
         fwd["Range"] = request.headers["range"]
     try:
-        req = ext_client(request).build_request("GET", src_url, headers=fwd)
-        r = await ext_client(request).send(req, stream=True)
+        _cli = _self_or(ext_client(request), request, src_url)
+        req = _cli.build_request("GET", src_url, headers=fwd)
+        r = await _cli.send(req, stream=True)
     except Exception as exc:
         # 直链连接失败：记忆坏线并自动换线重试一次
         if _autofail_on():
@@ -4387,9 +5639,96 @@ def vg_for(mg: str) -> str:
 
 @app.post("/v/api/v1/person/list/{guid}")
 async def person_list(guid: str, request: Request):
-    if not store.get_title_by_guid(guid) and not store.get_episode(guid):
+    """在线影片的演职员卡（飞牛独立接口，不是详情 overview 文本）。
+
+    仅热门/海量库读取 TMDB 缓存演员表；未命中先回空列表，enrich 后台补齐后
+    客户端下一次进入详情即显示。自定义/单源库与本地库绝不触发 TMDB 请求。
+    """
+    # 二级线路墙使用复合 guid；演员接口必须归一到原影片 guid 再查库。
+    base_guid = _parse_line_folder_guid(guid)
+    if base_guid is None:
+        _li = _parse_line_item_guid(guid)
+        base_guid = _li[0] if _li else None
+    if base_guid is None:
+        _ls = _parse_line_season_guid(guid)
+        base_guid = _ls[0] if _ls else guid
+    brief = None
+    ep = store.get_episode(base_guid)
+    if ep:
+        brief = store.get_title_by_guid(ep.get("online_guid", ""))
+    if brief is None:
+        brief = store.get_title_by_guid(base_guid)
+    # 榜单未绑定时也可按榜单标题/年份富化，无需先搜到 CMS 播放源。
+    if brief is None and chart_cache.is_chart_guid(base_guid):
+        meta = chart_cache.get_guid(base_guid) or {}
+        brief = {"guid": base_guid, "title": meta.get("title", ""),
+                 "year": meta.get("year", ""),
+                 "type_name": "电影" if meta.get("cat") == "movie" else "电视剧",
+                 "chart": meta}
+    # 海量/自定义目录冷片：仅在本地目录缓存反查；enrich 会按 scope 再过滤。
+    if brief is None:
+        try:
+            brief = catalog.find_brief_by_guid(base_guid)
+        except Exception:
+            brief = None
+    if brief is None:
+        try:
+            brief = catalog.identity_of_guid(base_guid)
+        except Exception:
+            brief = None
+    # store/目录缓存已淘汰时，历史快照仍保留 catalog_scope/chart 身份，可继续
+    # 为热门/海量历史片提供演员表；自定义库仍由 enrich 白名单排除。
+    if brief is None:
+        try:
+            brief = history.get_snapshot(base_guid)
+        except Exception:
+            brief = None
+    if not brief:
+        if base_guid != guid:
+            # 服务重启/冷片首次进入时，person/list 可能先于详情绑定到达；
+            # 复用现有非阻塞绑定，下一次进入或轮询即可拿到库身份与演员。
+            try:
+                prefetch_folder_binding(base_guid)
+            except Exception:
+                pass
+            return JSONResponse({"code": 0, "msg": "", "data": {
+                "total": 0, "list": []}})
         return await forward_upstream(request)
-    return JSONResponse({"code": 0, "msg": "", "data": {"total": 0, "list": []}})
+    # 旧绑定缺库身份时纯本地补齐，保证历史热门/海量片仍在识别范围内。
+    try:
+        brief = dict(brief)
+        if not (brief.get("chart") or brief.get("catalog_scope")):
+            _inherit_lib_identity(base_guid, brief)
+    except Exception:
+        pass
+    try:
+        import tmdb
+        meta = tmdb.enrich(brief) if tmdb.enabled() else None
+    except Exception:
+        meta = None
+    people = []
+    for idx, c in enumerate((meta or {}).get("cast") or []):
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        pid = c.get("id")
+        _source = str(c.get("source") or "tmdb")
+        person_guid = f"{_source}-person-{pid}" if pid else \
+            f"{_source}-person-" + hashlib.md5(name.encode("utf-8")).hexdigest()
+        profile = inj._poster(c.get("profile") or "")
+        people.append({
+            "guid": person_guid,
+            "person_guid": person_guid,
+            "name": name,
+            "original_name": c.get("original_name") or name,
+            "profile_path": profile,
+            "role": c.get("character") or "",
+            "job": "Actor",
+            "order": idx,
+            "is_favorite": 0,
+        })
+    return JSONResponse({"code": 0, "msg": "", "data": {
+        "total": len(people), "list": people}})
 
 
 @app.post("/v/api/v1/play/record")
@@ -4404,13 +5743,97 @@ async def play_record(request: Request):
         # 固定线路卡上报：归一化为原影片/基础集 guid 再记录，保证续播身份统一、
         # 不按资源站拆分；media/video guid 保留线路信息仅作参考，不参与历史键。
         body["item_guid"] = _normalize_history_guid(ig)
-        history.record(body)
+        history.record(body, snapshot=_history_snapshot(ig, body["item_guid"]))
         return JSONResponse({"code": 0, "msg": "", "data": True})
     if store.get_title_by_guid(ig) or store.get_episode(ig):
         # 记录在线播放进度到本地（继续观看），不上报官方库
-        history.record(body)
+        history.record(body, snapshot=_history_snapshot(ig, ig))
+        return JSONResponse({"code": 0, "msg": "", "data": True})
+    # store 缓存可能已淘汰该片，但 history 里已有该 guid（含快照）：进度仍应更新，
+    # 不能因此 forward 到官方（否则在线片的续播点会丢失、从头播放）。
+    if history.get(ig):
+        prev_snap = history.get_snapshot(ig)
+        history.record(body, snapshot=prev_snap)
         return JSONResponse({"code": 0, "msg": "", "data": True})
     return await forward_upstream(request)
+
+
+def _history_snapshot(raw_guid: str, norm_guid: str) -> dict | None:
+    """为一次播放记录构造精简 brief 快照（离线容错，任何异常返回 None）。
+
+    store 缓存可能已淘汰该片；快照让续播不依赖 store 是否仍保留。剧集按归一化
+    后的集 guid 提取当前集线路条目，电影存首条可播线路。
+    """
+    try:
+        import history as _hmod
+        brief = None
+        ep = store.get_episode(norm_guid)
+        if ep:
+            brief = store.get_title_by_guid(ep.get("online_guid", ""))
+        if brief is None:
+            brief = store.get_title_by_guid(norm_guid)
+        if brief is None:
+            # 复合线路卡：解析出原影片 guid 再试
+            parsed = _parse_line_item_guid(raw_guid)
+            if parsed:
+                brief = store.get_title_by_guid(parsed[0])
+                if brief is None and ep is None:
+                    ep = store.get_episode(norm_guid) or None
+        if brief is None:
+            return None
+        return _hmod.build_snapshot(brief, norm_guid, ep)
+    except Exception:  # noqa: BLE001  快照失败不得影响进度记录主流程
+        return None
+
+
+def _history_from_snapshot(rec: dict):
+    """store 缓存淘汰后，用历史快照重建 (brief, ep)。
+
+    返回 (brief, ep_or_None)；快照缺失/无效返回 (None, None)。
+    剧集快照的 lines 只含当前集条目，据此构造最小 ep 供 history_item/play_info 复用。
+    """
+    try:
+        snap = rec.get("snapshot")
+        if not isinstance(snap, dict) or not snap.get("guid"):
+            return None, None
+        brief = dict(snap)
+        ig = rec.get("item_guid", "")
+        # 集序号：真实 ep guid 是 hash 无法反解，依赖快照写入时存的 _ep_index
+        ep_idx = snap.get("_ep_index")
+        if ep_idx is None and isinstance(ig, str) and ig.startswith("ep:"):
+            try:
+                ep_idx = int(ig.rsplit(":", 1)[-1])
+            except ValueError:
+                ep_idx = None
+        ep = None
+        if ep_idx is not None:
+            try:
+                ep_idx = int(ep_idx)
+            except (TypeError, ValueError):
+                ep_idx = None
+        if ep_idx is not None:
+            lines = brief.get("lines") or {}
+            default_line = next(iter(lines), "")
+            ep = {
+                "ep_guid": snap.get("_ep_guid") or ig,
+                "online_guid": brief["guid"],
+                "index": ep_idx,
+                "episode_number": ep_idx + 1,
+                "season": 1,
+                "season_guid": season_guid(brief["guid"]),
+                "title": brief.get("title", ""),
+                "default_line": default_line,
+                "lines": list(lines.keys()),
+                "ep_title": (lines.get(default_line) or [{}])[0].get("title", "")
+                if default_line else "",
+                "line": default_line,
+            }
+        # 注意：不把精简快照回注 store 主缓存。快照每条线路只含当前集，回注会
+        # 覆盖 store 里可能存在的完整 brief（导致 is_tv 误判、ep_guid 对不上）。
+        # 快照仅在本次请求内用于构造 play/info 卡片，store 仍由搜索链路自行维护。
+        return brief, ep
+    except Exception:  # noqa: BLE001
+        return None, None
 
 
 @app.delete("/v/api/v1/play/record")
@@ -4461,15 +5884,25 @@ async def play_list(request: Request):
         if ep:
             brief = store.get_title_by_guid(ep["online_guid"])
         if not brief:
-            continue  # 缓存已淘汰的标题不再展示
+            # store 缓存已淘汰：用历史快照重建，使「继续播放」不丢失
+            brief, snap_ep = _history_from_snapshot(rec)
+            if snap_ep and not ep:
+                ep = snap_ep
+        if not brief:
+            continue  # 既无缓存也无快照（旧记录），无法展示
         show = ep.get("online_guid") if ep else brief.get("guid") or ig
         up = float(rec.get("updated_at", 0) or 0)
         card = inj.history_item(brief, rec, ep)
         card["_show"] = show
+        # 同一部剧可能同时有影片级记录和各集记录：集级（快照带 _ep_index）才是
+        # 真实续播点，优先于影片级；同级再按最近交互时间。
+        is_ep_rec = isinstance(rec.get("snapshot"), dict) and \
+            rec["snapshot"].get("_ep_index") is not None
+        rank = (1 if is_ep_rec else 0, up)
         if show:
             prev = best_by_show.get(show)
-            if prev is None or up >= prev[0]:
-                best_by_show[show] = (up, card)
+            if prev is None or rank >= prev[0]:
+                best_by_show[show] = (rank, card)
         else:
             standalone.append(card)
     online_items = [c for _, c in best_by_show.values()] + standalone
@@ -4772,6 +6205,26 @@ def _pan_match(text: str):
 # NameError、也绝不会出现网盘线。full 版加载时块内真实定义会覆盖这些兜底。
 PANSOU_LINE = "builtin-pansou::PanSou网盘高清"
 PANSOU_LABEL = "🎞️网盘高清（PanSou）"
+XIAOYA_LINE = "builtin-xiaoya::小雅资源"
+XIAOYA_LABEL = "小雅资源"
+_XIAOYA_MEDIA_MAP: dict[str, tuple] = {}
+
+
+def _is_xiaoya_line_name(line: str) -> bool:
+    return bool(line) and str(line).startswith("builtin-xiaoya::")
+
+
+if not features.CATVOD:
+    def _xiaoya_available() -> bool:
+        return False
+
+
+    def _xiaoya_manual_target(og: str, index: int = 0) -> dict:
+        return {}
+
+
+    async def _ensure_xiaoya_manual(og: str, index: int = 0):
+        return None
 
 
 def _is_pansou_line_name(line: str) -> bool:
@@ -4808,6 +6261,16 @@ def _pansou_mark_user_pick(mg: str) -> None:
 
 def _pansou_is_user_pick(mg: str) -> bool:
     return False
+
+
+def _pansou_dead_msg_active(mg: str) -> bool:
+    # lite 恒无网盘线：无 dead 提示窗口。
+    return False
+
+
+def _pansou_dead_cms_target(mg: str, request) -> dict | None:
+    # lite 恒无网盘线：无 dead 回退。
+    return None
 
 
 async def _pansou_login_qr_png(mg: str):
@@ -4920,7 +6383,7 @@ async def _latency_from_playlist(body: str, cand: dict,
             return None
         url = _self_url(first) if first.startswith("/") else first
         return await _first_seg_download_latency(
-            src_client(request), url, cand.get("headers")
+            _self_or(src_client(request), request, url), url, cand.get("headers")
             or {"User-Agent": "Mozilla/5.0"})
     except Exception:
         return None
@@ -5013,7 +6476,7 @@ async def _probe_latency(cand: dict, request: Request,
         # 网盘转存后是本服务根相对地址（/v/api/ext/pan/play?fid=…），经回环自调用
         url = _self_url(raw_url)
         headers = cand.get("headers") or {"User-Agent": "Mozilla/5.0"}
-        cli = src_client(request)
+        cli = _self_or(src_client(request), request, url)
 
         # 非 HLS（网盘 /d 直链、mp4 等）：Range GET 探测
         is_m3u8 = bool(cand.get("m3u8")) or bool(
@@ -5225,7 +6688,7 @@ _RESURRECT_FUT: dict[str, asyncio.Future] = {}  # 规范化片名 -> 后台回�
 async def _http_head_ok(url: str, headers: dict) -> bool:
     """不依赖 request 的首片段验活：Range 取 2KB，4xx/错误页/空体判死。"""
     try:
-        cli = app.state.ext
+        cli = _self_or(app.state.ext, None, url)
         req = cli.build_request(
             "GET", url, headers={**headers, "Range": _PROBE_RANGE})
         r = await cli.send(req, follow_redirects=True)
@@ -5309,7 +6772,7 @@ async def _resurrect_worker(picked: dict, mg: str, nkey: str) -> bool:
                     if is_hls:
                         cur, seg_url = real, ""
                         for _d in range(3):  # 跟随嵌套 master 取首个分片
-                            rr = await app.state.ext.get(
+                            rr = await _self_or(app.state.ext, None, cur).get(
                                 cur, headers=hdrs, timeout=15,
                                 follow_redirects=True)
                             txt = rr.text
@@ -5893,6 +7356,9 @@ try:
 except Exception:
     _MAIN_SLOW_BUDGET = 2.4
 _MAIN_SLOW_BUDGET = min(max(_MAIN_SLOW_BUDGET, 0.8), 2.8)
+# 社区新版 iOS media/range 专用的真实清单就绪预算；超时只返回占位，
+# 不取消 _get_playlist_cached 的共享单飞任务。
+_IOS_READY_BUDGET = 2.2
 
 
 def _is_slow_line(p: dict) -> bool:
@@ -5946,6 +7412,44 @@ def _playlist_cache_key(picked: dict) -> str:
     return f'{picked.get("online_guid","")}|{picked.get("line","")}|{int(picked.get("index",0) or 0)}'
 
 
+def _custom_hls_skip_ranges(picked: dict) -> list[tuple[float, float]] | None:
+    """仅用户显式开启的 middle 清单跳过；默认 None，保持既有播放语义。"""
+    og = picked.get("online_guid")
+    if not og or picked.get("t4"):
+        return None
+    import skip_marks as _sm
+    return _sm.hls_ranges(season_guid(og, int(picked.get("season") or 1)))
+
+
+def _inject_hls_start(body: str, picked: dict) -> str:
+    """给点播清单注入 #EXT-X-START，让原生 HLS 播放器（App/TV）从续播点起播。
+
+    Web 的 hls.js 用 JS startPosition 定位，但 Flutter 原生播放器（ExoPlayer/
+    AVPlayer）不读 JS，只认 HLS 标准的 EXT-X-START。本地文件靠 Range seek 续播
+    正常，在线 HLS 没有该标签就会从头播。仅对带 ENDLIST 的点播 VOD 注入，直播
+    不加；同一清单只注入一次。失败原样返回，不影响播放。
+    """
+    try:
+        if not body or "#EXT-X-START" in body or "#EXT-X-ENDLIST" not in body:
+            return body
+        eg = picked.get("ep_guid")
+        if not eg:
+            return body
+        rec = history.get(eg)
+        ts = int(float((rec or {}).get("ts") or 0))
+        if ts <= 0:
+            return body
+        # PRECISE=YES 要求精确从该偏移起播；TIME-OFFSET 为正表示距片头秒数
+        tag = f"#EXT-X-START:TIME-OFFSET={ts},PRECISE=YES\n"
+        lines = body.split("\n")
+        # 插在 #EXTM3U 之后、其它标签之前（HLS 规范允许在媒体清单任意位置）
+        if lines and lines[0].strip() == "#EXTM3U":
+            return "\n".join([lines[0], tag.rstrip("\n")] + lines[1:])
+        return tag + body
+    except Exception:  # noqa: BLE001  注入失败不得影响清单可用性
+        return body
+
+
 async def _build_playlist_body(mg: str, picked: dict, request: Request):
     """抓取该线路的上游媒体列表，并把分片改写为经本代理的绝对地址。
     返回 (body_text, base_url)；失败返回 (None, None)。"""
@@ -5992,7 +7496,9 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     try:
         import adfilter as _adfilter
         if _adfilter.enabled():
-            text, _ad_removed = _adfilter.filter_hls(text, cur or src_url)
+            text, _ad_removed = _adfilter.filter_hls(
+                text, cur or src_url,
+                skip_ranges=_custom_hls_skip_ranges(picked))
     except Exception:
         _log.info("hls adfilter failed", exc_info=True)
 
@@ -6109,7 +7615,8 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
                     extra = sel_qs
                 out_lines.append(_seg_url(mg, urllib.parse.urljoin(cur, line), extra))
             seg_index += 1
-    return "\n".join(out_lines) + "\n", cur
+    _body = "\n".join(out_lines) + "\n"
+    return _inject_hls_start(_body, picked), cur
 
 
 async def _get_playlist_cached(mg: str, picked: dict, request: Request,
@@ -6203,6 +7710,60 @@ def _warm_playlist(mg: str, picked: dict, request: Request) -> None:
     asyncio.create_task(_get_playlist_cached(mg, picked, request))
 
 
+def _ios_prepare_playlist(mg: str, target: dict, request: Request) -> bool:
+    """社区新版策略：详情/取流只启动当前线单飞，不增加候选、不等待。"""
+    if _client_of(request).kind != clientmod.IOS or not target or target.get("t4"):
+        return False
+    if target.get("_pansou_manual") or target.get("_xiaoya_manual") \
+            or _is_pansou_line_name(target.get("line", "")) \
+            or _is_xiaoya_line_name(target.get("line", "")):
+        return False
+    _wrapper, is_hls = _guess_wrapper(target)
+    if not is_hls:
+        return False
+    try:
+        _warm_playlist(mg, target, request)
+        return True
+    except Exception as exc:
+        _log.debug("iOS playlist prewarm failed: %s", exc)
+        return False
+
+
+async def _ios_stream_playlist_meta(mg: str, target: dict, request: Request) -> dict:
+    """只读已就绪的共享清单；pending/失败立即返回，绝不在 stream 等待上游。
+
+    与社区 get_playlist_meta 一致。2.2s 就绪窗口只存在于
+    iOS media/range → preset(from=mr) → main(ph=1)。
+    """
+    if not _ios_prepare_playlist(mg, target, request):
+        return {}
+    key = _playlist_cache_key(target)
+    now = time.time()
+    body = None
+    hit = _PLAYLIST_CACHE.get(key)
+    if hit and now - hit[0] < _PLAYLIST_TTL:
+        body = hit[1]
+    else:
+        # _PLAYLIST_FUT 直接保存 asyncio.Future，不是 (timestamp, future)。
+        fut = _PLAYLIST_FUT.get(key)
+        if fut is not None and fut.done() and not fut.cancelled():
+            try:
+                body = fut.result()
+            except Exception:
+                body = None
+    if isinstance(body, (bytes, bytearray)):
+        text = bytes(body).decode("utf-8-sig", "replace")
+    elif isinstance(body, str):
+        text = body
+    else:
+        return {}
+    if not _playlist_has_segment(text):
+        return {}
+    duration = int(sum(float(v) for v in
+                       re.findall(r"#EXTINF:([\d.]+)", text)))
+    return {"duration": max(1, duration)} if duration > 0 else {}
+
+
 # preset 菜单预热线：飞牛播放器拿到多线路 master 后，会在【起播前】对每条变体串行预取
 # 一次 main（冷清单每条要真打上游 150~300ms，20 条串行累计 4~25s，表现为“起播慢”，
 # 实测 play/play 到首个分片被拖到 4.7s）。preset 返回前并发后台预热所有普通 CMS 线
@@ -6229,6 +7790,85 @@ def _warm_preset_lines(mg: str, targets: list[dict], request: Request) -> None:
     return None
 
 
+def _ios_playlist_absolute_uris(body: bytes, request: Request) -> bytes:
+    """仅 iOS：把清单内本代理的分片/变体/URI 属性改写成当前外部 origin 的绝对地址。
+
+    新版 fncache 会把清单缓存到本地（文件或本地代理）再交给 AVPlayer，根相对
+    `/v/media/online/seg/...` 随之失去远端 HTTP base，被解析成本地路径，于是一个
+    分片都不发（实测 preset 200 后零 seg）。社区 fork 也曾用绝对地址修此问题
+    （6d792c3），后因丢端口回退相对——但回退重新引入了该 bug。这里用请求自身的
+    Host/X-Forwarded-Proto（含端口）生成绝对地址，保留短 .ts 路径不变。
+    共享缓存仍是规范根相对正文；已有绝对源站 URL 与非 HTTP scheme 不动。
+    """
+    try:
+        text = body.decode("utf-8")
+    except Exception:
+        return body
+    if not text.lstrip("\ufeff").startswith("#EXTM3U"):
+        return body
+    base = _absolute_media_url(request, request.url.path)
+    if "://" not in base:
+        return body
+
+    def _abs(u: str) -> str:
+        if u.startswith("/") and "://" not in u and u.startswith(ONLINE_PREFIX):
+            return urllib.parse.urljoin(base, u)
+        return u
+
+    out = []
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            new = _abs(stripped)
+            if new != stripped:
+                line = line.replace(stripped, new, 1)
+        elif 'URI="' in line:
+            line = re.sub(r'URI="([^"]+)"',
+                          lambda m: 'URI="' + _abs(m.group(1)) + '"', line)
+        out.append(line)
+    return "".join(out).encode("utf-8")
+
+
+def _m3u8_resp(body, request: Request, headers: dict = None) -> Response:
+    """返回完整 HLS 文本清单；Range 探测不能切成不可解析的字节片段。"""
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    is_ios = _client_of(request).kind == clientmod.IOS
+    if is_ios:
+        # 新版 fncache 对长查询分片处理不稳。共享缓存仍保存规范长 URL，
+        # 仅把发往 iOS 的响应副本改成本服务短 .ts 路径。
+        root = ONLINE_PREFIX + "/"
+        path = request.url.path
+        if path.startswith(root):
+            mg = path[len(root):].split("/", 1)[0]
+            if mg:
+                # RFC 8216 要求每一行（包括最后一行）以换行结束。
+                # 新版 iOS 可能整份拒绝缺少末尾换行的清单，Android通常容忍。
+                if (body.startswith((b"#EXTM3U", b"\xef\xbb\xbf#EXTM3U"))
+                        and not body.endswith((b"\n", b"\r"))):
+                    body += b"\n"
+                body = hls_short.shorten_playlist(body, mg, ONLINE_PREFIX)
+                # 短 .ts 仍是根相对；fncache 本地缓存会使其失去远端 base。
+                # 进一步改写成外部绝对地址，AVPlayer 才会真正发起分片请求。
+                body = _ios_playlist_absolute_uris(body, request)
+    h = {"Access-Control-Allow-Origin": "*"}
+    if headers:
+        h.update(headers)
+    if is_ios:
+        # 社区新版 iOS 适配：no-cache 仍允许 fncache 存储并反复取回清单；
+        # 禁止存储并关闭该清单连接，避免复用播放前的缓存状态。
+        h["Cache-Control"] = "no-store"
+        h["Connection"] = "close"
+    # m3u8 是播放指令而非可随机读取的媒体字节。即使 fncache 发 Range，也必须
+    # 返回完整 200；二进制 seg/direct/relay 的 Range 由各自响应单独处理。
+    for key in list(h):
+        if key.lower() in ("content-length", "content-range", "accept-ranges"):
+            h.pop(key)
+    h["Content-Length"] = str(len(body))
+    return Response(body, status_code=200,
+                    media_type="application/vnd.apple.mpegurl", headers=h)
+
+
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/preset.m3u8")
 async def hls_preset(mg: str, request: Request):
     _pl = request.query_params.get("line")
@@ -6238,9 +7878,23 @@ async def hls_preset(mg: str, request: Request):
     # 播放页就会漏登记，导致 main 误判“非手切”回落 CMS、网盘线永远 arm 不起来。
     if _pl == PANSOU_LINE:
         _pansou_mark_user_pick(mg)
+    # 完整复刻社区 v0.0.2.16 的 iOS media/range 入口：preset 只是稳定 URL，
+    # 实际请求必须改写成 main + ph=1，启用 2.2s 就绪预算；慢源先回可轮询的
+    # 占位媒体清单，后台同一单飞继续抓取。只转发原 query 会漏掉这套恢复机制。
+    if (_client_of(request).kind == clientmod.IOS
+            and request.query_params.get("from") == "mr"):
+        scope = dict(request.scope)
+        scope["path"] = f"{ONLINE_PREFIX}/{mg}/main.m3u8"
+        main_query = {"line": _pl or "", "index": str(idx0), "ph": "1"}
+        for key in ("start", "phwait"):
+            value = request.query_params.get(key)
+            if value:
+                main_query[key] = value
+        scope["query_string"] = urllib.parse.urlencode(main_query).encode()
+        return await hls_main(mg, Request(scope))
     # direct/mp4 取流失败回跳入口：直接给占位 master，不再枚举可能同样失效的线路
     if request.query_params.get("ph") == "1":
-        return _placeholder_master_response(idx0)
+        return _placeholder_master_response(idx0, mg, request)
     # 榜单片可能尚未绑定：确保后台绑定任务已启动，但 preset【绝不长时间等待】
     #（搜索最坏 25s，会先撞上客户端~3s 首字节超时，导致连占位都拿不到）。仅极短
     # 等一下，未就绪立刻回占位 master，由 main(phwait) 继续等待并自动切正片。
@@ -6249,7 +7903,7 @@ async def hls_preset(mg: str, request: Request):
         start_resolve_chart(_cg)
     picked = _pick_episode(mg, request)
     if not picked:
-        return _placeholder_master_response(idx0)
+        return _placeholder_master_response(idx0, mg, request)
     # 起播即跳过已知坏线（用户显式选线除外）
     picked = _dodge_known_bad(picked, request)
     # 注意：此处不 await _resolve_if_needed —— preset 只输出线路变体菜单，
@@ -6324,7 +7978,7 @@ async def hls_preset(mg: str, request: Request):
                 or t.get("resolve") or t.get("redirect") or _need_resolve(t):
             hls_targets.append(t)
     if not hls_targets:
-        return _placeholder_master_response(idx0)
+        return _placeholder_master_response(idx0, mg, request)
     # 显式线单变体时，仍在后台并发预热该片全部普通 CMS 线（供线路菜单切线秒切），
     # 但不把它们写进本次 master，避免播放器串行预取拖慢首帧。
     if explicit_line and explicit_line != PANSOU_LINE:
@@ -6368,6 +8022,8 @@ async def hls_preset(mg: str, request: Request):
         # 手动 PanSou 线即使排首位也绝不带 auto=1（它必须由用户主动选择才触发搜索）
         if is_auto_first and not _is_manual_pansou(t):
             q["auto"] = "1"
+        # 保持 v1.1.0 已验证的 master 相对变体契约，由播放器基于 preset URL
+        # 解析到同目录 main；不要再按客户端改写成另一种路径形状。
         return "main.m3u8?" + urllib.parse.urlencode(q)
 
     # 起播前并发后台预热最可能起播的若干普通 CMS 线，摊平播放器对各变体串行预取
@@ -6398,14 +8054,14 @@ async def hls_preset(mg: str, request: Request):
             # 仅首个（自动起播）变体带 auto=1
             out.append(variant_uri(t, auto_mode and i == 0))
         master = "\n".join(out) + "\n"
-    return Response(master, media_type="application/vnd.apple.mpegurl",
-                    headers={"Access-Control-Allow-Origin": "*"})
+    return _m3u8_resp(master, request)
 
 
 _PROVIDER_CN = {
     "baofeng": "暴风", "ffzy": "非凡", "lzi": "量子", "wujin": "无尽",
     "youku": "优酷", "guangsu": "光速", "ruyi": "如意", "jisu": "极速",
     "xinlang": "新狼", "dytt": "电影天堂", "s360": "360",
+    "builtin-xiaoya": XIAOYA_LABEL,
 }
 _GROUP_CN = {"m3u8": "主线路", "yun": "云播", "ff": "非凡", "uk": "优酷",
              "gs": "光速", "bf": "暴风", "lz": "量子"}
@@ -6560,6 +8216,10 @@ def _cached_sibling_playlist(picked: dict, *, prefer: str | None = None):
 
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/main.m3u8")
 async def hls_main(mg: str, request: Request):
+    return await _hls_main_impl(mg, request)
+
+
+async def _hls_main_impl(mg: str, request: Request):
     phwait = request.query_params.get("phwait") == "1"
     picked = None
     _req_t0 = time.time()
@@ -6573,6 +8233,17 @@ async def hls_main(mg: str, request: Request):
     # 占位自修复通道：preset 尚未拿到任何线路时让播放器进入占位，本端点负责等待
     # 后台绑定/找线；期间一律回占位 HLS（200），绝不返回 4xx/5xx 锁死菜单。
     if phwait:
+        # 网盘线 dead：先在播放画面烧字提示"网盘分享已失效，已切换在线线路"数秒，
+        # 窗口过后放行下方正常选线回退在线 CMS——明确告知而非静默回退。
+        if _pansou_dead_msg_active(mg):
+            return _placeholder_playlist_response(mg, request=request)
+        # 网盘 dead 提示窗口过后：按底层影片 og 回退在线 CMS（绕过死的网盘 target），
+        # 实现"已切换在线线路"。picked 置为 CMS 目标后，下方 _pick_episode 不再覆盖。
+        _cms_fb = _pansou_dead_cms_target(mg, request)
+        if _cms_fb is not None:
+            picked = _cms_fb
+            request.state._failover_picked = picked
+            request.state._play_mg = mg
         og = chart_guid_by_media(mg)
         # mg 本身是 chart guid（媒体库直进）时，绑定记录挂在其 media guid 上
         mg_eff = media_guid(og) if (og and og == mg) else mg
@@ -6594,7 +8265,7 @@ async def hls_main(mg: str, request: Request):
                 or (og == mg and _pick_episode(mg_eff, request))):
             # 非榜单片也给一次后台按片名找线机会（由 preset/点击侧已触发则复用）。
             # 始终回【直播式】占位（无 ENDLIST，播放器持续重拉不报错）。
-            return _placeholder_playlist_response(mg)
+            return _placeholder_playlist_response(mg, request=request)
         # 已绑定：落入正常流程（继续按下面的 query 决定线路；phwait 不指定具体线，
         # 走默认/竞速），播放真实清单。
 
@@ -6615,7 +8286,7 @@ async def hls_main(mg: str, request: Request):
         if _pansou_manual_state(mg) != "ready":
             if _ttitle:
                 _pansou_manual_arm(mg, _ttitle, _pidx)
-            return _placeholder_playlist_response(mg)
+            return _placeholder_playlist_response(mg, request=request)
         _snap = _PANSOU_MAN_SNAP.get(mg)
         if _snap:
             picked = dict(_snap, index=_pidx)
@@ -6662,7 +8333,12 @@ async def hls_main(mg: str, request: Request):
                     explicit_line = picked.get("line")
                     auto_play = True
 
-    if explicit_line == PANSOU_LINE:
+    if explicit_line == PANSOU_LINE or (
+            phwait and _pansou_is_user_pick(mg)
+            and _pansou_manual_state(mg) != "dead"):
+        # phwait 转正通道：/direct 等转存超时回占位后，播放器重拉 main 不带 line
+        # 参数，也要能接住就绪的网盘转存（就绪即播，不浪费已成功的转存）。dead 由
+        # 上方 phwait 的提示/CMS 回退处理，这里不重复接管。
         base = store.resolve_media_guid(mg)
         title = (base or {}).get("title") or (base or {}).get("ep_title") or ""
         pidx = int(request.query_params.get("index", (base or {}).get("index", 0)) or 0)
@@ -6671,10 +8347,10 @@ async def hls_main(mg: str, request: Request):
             # 仅待命、记录片名，绝不在这里搜索/转存（main 会被菜单预取）。
             # 真正触发发生在用户切到该线、播放器拉占位分片时（placeholder kick）。
             _pansou_manual_arm(mg, title, pidx)
-            return _placeholder_playlist_response(mg)
+            return _placeholder_playlist_response(mg, request=request)
         snap = _PANSOU_MAN_SNAP.get(mg)
         if not snap:
-            return _placeholder_playlist_response(mg)
+            return _placeholder_playlist_response(mg, request=request)
         picked = dict(snap, index=pidx)
         request.state._failover_picked = picked
         request.state._play_mg = mg
@@ -6691,19 +8367,39 @@ async def hls_main(mg: str, request: Request):
             body = await asyncio.wait_for(
                 asyncio.shield(_build_pan()), timeout=_MAIN_SLOW_BUDGET)
         except asyncio.TimeoutError:
-            return _placeholder_playlist_response(mg)
+            return _placeholder_playlist_response(mg, request=request)
         if body and (body is _NOT_HLS or _playlist_has_segment(body)):
             if body is _NOT_HLS:
-                return RedirectResponse(picked["url"], status_code=302,
+                # 网盘直链 MP4：走 /direct 取新鲜签名直链 302（阿里/UC 免 NAS 中转），
+                # 而非 picked 的中转端点；此时转存已就绪，/direct 即 302，不会循环。
+                _dqp = urllib.parse.urlencode({"line": PANSOU_LINE, "index": pidx})
+                return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/direct?{_dqp}",
+                                        status_code=302,
                                         headers={"Cache-Control": "no-store"})
-            return Response(body, media_type="application/vnd.apple.mpegurl",
-                            headers={"Cache-Control": "no-cache",
-                                     "Access-Control-Allow-Origin": "*"})
+            return _m3u8_resp(body, request, {"Cache-Control": "no-cache"})
         # 抓取瞬间失败/空清单：回占位等下次轮询，不弹错误锁菜单
-        return _placeholder_playlist_response(mg)
+        return _placeholder_playlist_response(mg, request=request)
 
     # 起播即跳过已知坏线（用户显式选线除外），避免无谓探测延迟
     picked = _dodge_known_bad(picked, request)
+
+    # 社区 v0.0.2.16 的 iOS from=mr 完整路径：只给真实清单 2.2s 就绪预算。
+    # stream/list、stream 和 media/range 已启动的同一 _PLAYLIST_FUT 会被复用；
+    # 超时绝不取消它，而是返回占位媒体清单，让 fncache/播放器继续轮询。
+    if (request.query_params.get("ph") == "1"
+            and _client_of(request).kind == clientmod.IOS):
+        _warm_playlist(mg, picked, request)
+        try:
+            body = await asyncio.wait_for(
+                asyncio.shield(_get_playlist_cached(mg, picked, request)),
+                timeout=_IOS_READY_BUDGET)
+        except asyncio.TimeoutError:
+            return _placeholder_playlist_response(mg, request=request)
+        except Exception:
+            body = None
+        if (body is not None and body is not _NOT_HLS
+                and _playlist_has_segment(body)):
+            return _m3u8_resp(body, request, {"Cache-Control": "no-cache"})
 
     async def _serve_normal(_p: dict):
         # 【自动起播秒播快路径】auto 起播时，先看本片本片是否已有预建好的真实清单：
@@ -6728,19 +8424,15 @@ async def hls_main(mg: str, request: Request):
                                 and "_placeholder/" not in _fbc[1][:400]):
                             _log.info("播放中检测到慢线，静默切换 %s -> %s",
                                       _p.get("line"), _faster)
-                            return Response(_fbc[1],
-                                            media_type="application/vnd.apple.mpegurl",
-                                            headers={"Cache-Control": "no-cache",
-                                                     "Access-Control-Allow-Origin": "*"})
+                            return _m3u8_resp(_fbc[1], request,
+                                              {"Cache-Control": "no-cache"})
             except Exception:
                 pass
         if auto_play:
             _fast = remembered_fast_line(_p)
             _ready = _cached_sibling_playlist(_p, prefer=_fast)
             if _ready is not None:
-                return Response(_ready, media_type="application/vnd.apple.mpegurl",
-                                headers={"Cache-Control": "no-cache",
-                                         "Access-Control-Allow-Origin": "*"})
+                return _m3u8_resp(_ready, request, {"Cache-Control": "no-cache"})
         # 线路健康探测 + 自动选最快线（含为胜者建清单，可能耗时）：必须在总预算内，
         # 否则自动竞速慢源时首个 main 仍可能超过客户端~3s 超时。
         if _autofail_on():
@@ -6769,7 +8461,7 @@ async def hls_main(mg: str, request: Request):
             # v0.2.42：普通 CMS 抓流失败直接报错，不返回假 HLS 造成无限占位；
             # 加固/爬虫等慢源仍保留占位自愈通道。
             if _is_slow_line(_p):
-                return _placeholder_playlist_response(mg)
+                return _placeholder_playlist_response(mg, request=request)
             return Response("fetch fail upstream", status_code=502)
         if body is _NOT_HLS:
             # 预判为 HLS、解析后实为 mp4：302 到直链代理（direct 复用已解析结果）
@@ -6785,14 +8477,12 @@ async def hls_main(mg: str, request: Request):
                     body2 = await _get_playlist_cached(mg, alt, request)
                     if body2 and body2 is not _NOT_HLS \
                             and _playlist_has_segment(body2):
-                        return Response(body2, media_type="application/vnd.apple.mpegurl",
-                                        headers={"Cache-Control": "no-cache",
-                                                 "Access-Control-Allow-Origin": "*"})
+                        return _m3u8_resp(body2, request, {"Cache-Control": "no-cache"})
             if status == "fail":
                 return Response("暂无可播线路（该源分片已失效，且未找到其他可用源）",
                                 status_code=502)
             if _is_slow_line(_p):
-                return _placeholder_playlist_response(mg)
+                return _placeholder_playlist_response(mg, request=request)
             # v0.2.42 running：让客户端 3 秒后重试，不返回占位视频。
             return Response("正在为你寻找可用线路…", status_code=503,
                             headers={"Retry-After": "3",
@@ -6800,9 +8490,7 @@ async def hls_main(mg: str, request: Request):
         _sk = sourcehealth.source_key_of(_p.get("line"), _p)
         if _sk:
             sourcehealth.record(_sk, True)
-        return Response(body, media_type="application/vnd.apple.mpegurl",
-                        headers={"Cache-Control": "no-cache",
-                                 "Access-Control-Allow-Origin": "*"})
+        return _m3u8_resp(body, request, {"Cache-Control": "no-cache"})
 
     # 起播策略（复刻 v0.2.17 的秒播语义）：
     #  - 普通 CMS 直链：【同步等到真清单】，竞速 gather 各候选(单条≤4s)、胜者当场建清单，
@@ -6827,7 +8515,7 @@ async def hls_main(mg: str, request: Request):
         return await asyncio.wait_for(asyncio.shield(fut),
                                       timeout=_budget_left(floor=0.2))
     except asyncio.TimeoutError:
-        return _placeholder_playlist_response(mg)
+        return _placeholder_playlist_response(mg, request=request)
 
 
 def _cors_preflight() -> Response:
@@ -6855,7 +8543,8 @@ _PH_SEG_DUR = 2.0
 _PH_WIN = 3  # 直播式滑动窗口分片数（3×2s≈6s：缩短冷片占位后的转正重拉间隔）
 
 
-def _placeholder_playlist_response(mg: str = "", live: bool = True) -> Response:
+def _placeholder_playlist_response(mg: str = "", live: bool = True,
+                                   request: Request = None) -> Response:
     """返回循环提示 HLS（HTTP 200）。飞牛对 4xx/5xx 清单会弹“播放出错”并锁死
     线路菜单；200 的有效 HLS 让播放器停在提示画面、菜单仍可切换。
 
@@ -6871,34 +8560,61 @@ def _placeholder_playlist_response(mg: str = "", live: bool = True) -> Response:
         lines.append(f"#EXTINF:{_PH_SEG_DUR:.3f},")
         lines.append(f"{_PH_SEG_TS}?n={seq + i}")
     body = "\n".join(lines) + "\n"
+    headers = {"Cache-Control": "no-store",
+               "Access-Control-Allow-Origin": "*",
+               "X-fnmedia-Placeholder": "1"}
+    if request is not None:
+        # iOS 占位清单同样走统一出口：no-store + Connection close + 末尾换行。
+        return _m3u8_resp(body.encode("utf-8"), request, headers)
     return Response(content=body, media_type="application/vnd.apple.mpegurl",
-                    headers={"Cache-Control": "no-store",
-                             "Access-Control-Allow-Origin": "*",
-                             "X-fnmedia-Placeholder": "1"})
+                    headers=headers)
 
 
-def _placeholder_master_response(idx: int = 0) -> Response:
-    """线路未就绪时的【master】占位（HTTP 200）。返回单变体，其 main 带 phwait=1，
+def _placeholder_master_response(idx: int = 0, mg: str = "",
+                                 request: Request = None) -> Response:
+    """线路未就绪时的【master】占位。返回单变体，其 main 带 phwait=1，
     hls_main 见到该标记会持续返回占位媒体清单（不挑线路、不报 4xx/5xx），后台绑定/
     找线完成后由后续正常请求自动切回正片。保证任何情况下播放器都不弹“播放出错”、
-    线路菜单不被锁死。"""
+    线路菜单不被锁死。变体与真实 master 一样使用 v1.1.0 的相对路径；
+    带 request 时统一返回完整清单，忽略 fncache 的 Range 探测。"""
     q = urllib.parse.urlencode({"index": idx, "phwait": "1"})
     body = ("#EXTM3U\n#EXT-X-VERSION:3\n"
             '#EXT-X-STREAM-INF:BANDWIDTH=1000000,PROGRAM-ID=1,NAME="正在准备线路…"\n'
             f"main.m3u8?{q}\n")
-    return Response(content=body, media_type="application/vnd.apple.mpegurl",
-                    headers={"Cache-Control": "no-store",
-                             "Access-Control-Allow-Origin": "*",
-                             "X-fnmedia-Placeholder": "1"})
+    response = Response(content=body, media_type="application/vnd.apple.mpegurl",
+                        headers={"Cache-Control": "no-store",
+                                 "Access-Control-Allow-Origin": "*",
+                                 "X-fnmedia-Placeholder": "1"})
+    if request is not None:
+        return _m3u8_resp(response.body, request, dict(response.headers))
+    return response
 
 
-def _placeholder_ts_response() -> Response:
+def _segment_response_headers(request: Request, headers, drop=None) -> dict:
+    """iOS 分片按社区已验证契约收敛响应头，其它端保持原有透传。"""
+    if _client_of(request).kind != clientmod.IOS:
+        return _safe_response_headers(headers, drop)
+    blocked = {str(k).lower() for k in (drop or set())}
+    out = {}
+    for name in ("content-type", "content-range", "accept-ranges", "etag"):
+        if name not in blocked and headers.get(name):
+            out[name] = headers[name]
+    out["Access-Control-Allow-Origin"] = "*"
+    out["Cache-Control"] = "public, max-age=3600"
+    # 新版 iOS mediaserverd 长时间占用分片连接；与社区修复一致，用完即关。
+    out["Connection"] = "close"
+    return out
+
+
+def _placeholder_ts_response(request: Request = None) -> Response:
     p = _PH_DIR / "placeholder.ts"
     if not p.exists():
         return Response("not found", status_code=404)
-    return FileResponse(p, media_type="video/mp2t",
-                        headers={"Cache-Control": "public, max-age=86400",
-                                 "Access-Control-Allow-Origin": "*"})
+    headers = {"Cache-Control": "public, max-age=86400",
+               "Access-Control-Allow-Origin": "*"}
+    if request is not None and _client_of(request).kind == clientmod.IOS:
+        headers["Connection"] = "close"
+    return FileResponse(p, media_type="video/mp2t", headers=headers)
 
 
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/_placeholder/placeholder.ts")
@@ -6922,11 +8638,22 @@ async def placeholder_ts(mg: str, request: Request):
                                     headers={"Cache-Control": "no-store",
                                              "Access-Control-Allow-Origin": "*",
                                              "X-fnmedia-PanLogin": "1"})
-        elif _st in ("armed", "pending", "ready", "dead"):
+        elif _st == "dead":
+            # 网盘分享失效：直接在播放画面烧字提示，明确告知而非静默回退。
+            # phwait 侧 _pansou_dead_msg_active 控制提示窗口，窗口过后自动切在线线。
+            _pansou_manual_kick(mg)
+            ts_bytes = await panqr.build_message_ts_async(
+                "网盘分享已失效", "已切换在线线路")
+            if ts_bytes:
+                return Response(content=ts_bytes, media_type="video/mp2t",
+                                headers={"Cache-Control": "no-store",
+                                         "Access-Control-Allow-Origin": "*",
+                                         "X-fnmedia-PanDead": "1"})
+        elif _st in ("armed", "pending", "ready"):
             _pansou_manual_kick(mg)
     except Exception:
         pass
-    return _placeholder_ts_response()
+    return _placeholder_ts_response(request)
 
 
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/seg")
@@ -6949,23 +8676,70 @@ async def hls_seg(mg: str, request: Request):
         fwd.pop("Range", None)
     if "range" in request.headers and request.query_params.get("dec") != "1":
         fwd["Range"] = request.headers["range"]
+    if _client_of(request).kind == clientmod.IOS and request.query_params.get("dec") != "1":
+        # fncache 会带条件请求；与社区 proxy_media 一致，仅 iOS 补传这两个头。
+        for name in ("if-range", "if-none-match"):
+            if request.headers.get(name):
+                fwd[name] = request.headers[name]
+    is_decrypt = request.query_params.get("dec") == "1"
+    _need_pan_cookie = _host.endswith("drive.quark.cn") or _host.endswith(".quark.cn") \
+        or _host.endswith(".uc.cn")
+    _stream_transport = not is_decrypt and not _need_pan_cookie
     try:
-        # 分片在播放中途持续拉取，对瞬时抖动必须重试，否则单次失败播放器直接报错
-        r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0)
+        # 普通分片从 TCP 响应开始就是流式，不能再经 client.get() 预读整段。
+        # AES/网盘 Cookie 路径维持原整段重试语义。
+        if _stream_transport:
+            r = await ext_get_stream_retry(request, src_url, fwd, tries=4, timeout=30.0)
+        else:
+            r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0)
     except Exception as exc:
         _log.warning("seg fetch fail %s %s", type(exc).__name__,
                      urllib.parse.urlsplit(src_url).netloc)
         return Response(f"seg fail {type(exc).__name__}", status_code=502)
 
-    # 流式快路径：普通、无需服务端处理的分片【边收边发】，首字节不再等整段下完，
-    # 对慢 CDN（分片 1~10s）能显著降低播放器缓冲等待、减少“放一会卡住”。
-    # 仍需整段处理的情形不走这里：AES 解密(dec=1)、夸克/UC 网盘分片（保证 Cookie
-    # 注入语义统一）。PNG 伪装分片在生成器里读首块嗅探，发现 PNG 头则转缓冲剥壳。
-    is_decrypt = request.query_params.get("dec") == "1"
-    _need_pan_cookie = _host.endswith("drive.quark.cn") or _host.endswith(".quark.cn") \
-        or _host.endswith(".uc.cn")
-    if (not is_decrypt and not _need_pan_cookie
-            and r.status_code in (200, 206) and hasattr(r, "aiter_bytes")):
+    # 流式快路径：普通、无需服务端处理的分片【边收边发】，首字节不再等整段下完。
+    # PNG 伪装分片在生成器里读首块嗅探，发现 PNG 头则转缓冲剥壳；非 identity
+    # 编码先由 httpx 读完整并解码，避免 raw 流与响应头编码语义冲突。
+    _content_encoding = (r.headers.get("content-encoding") or "identity").lower()
+    _can_stream = (_stream_transport and r.status_code in (200, 206)
+                   and _content_encoding in ("", "identity")
+                   and hasattr(r, "aiter_raw"))
+    _presniff = None
+    _presniff_body = None
+    _presniff_unwrapped = False
+    if _can_stream and _client_of(request).kind == clientmod.IOS:
+        # 响应头必须在首字节前确定：iOS 先嗅探首块，PNG 则收齐剥壳后按新实体
+        # 返回；普通 TS 保留上游 Range/ETag/Content-Length 并继续流式发送。
+        ait = r.aiter_raw(64 * 1024)
+        try:
+            first = await ait.__anext__()
+        except StopAsyncIteration:
+            first = b""
+        if first[:8] == b"\x89PNG\r\n\x1a\n":
+            chunks = [first]
+            async for rest in ait:
+                chunks.append(rest)
+            raw = b"".join(chunks)
+            await r.aclose()
+            try:
+                import quality as _q
+                payload, _ = _q._unwrap_segment(raw)
+                if payload is not None:
+                    _presniff_body = payload
+                    _presniff_unwrapped = True
+            except Exception:
+                pass
+            if _presniff_body is None:
+                _presniff_body = raw
+            _can_stream = False
+        else:
+            _presniff = (ait, first)
+    if not _can_stream and _stream_transport and _presniff_body is None:
+        try:
+            await r.aread()
+        finally:
+            await r.aclose()
+    if _can_stream:
         # 播放中实时分片测速上下文（用于持续慢源静默换线）
         _tog = (picked.get("online_guid", "") if picked else "") or \
             store.online_guid_by_media(mg)
@@ -6977,14 +8751,24 @@ async def hls_seg(mg: str, request: Request):
         async def _stream_seg():
             buf = b""
             sniffed = False
+            nbytes = 0
+            ait = _presniff[0] if _presniff is not None else r.aiter_raw(64 * 1024)
             try:
-                async for chunk in r.aiter_bytes(64 * 1024):
+                if _presniff is not None:
+                    first = _presniff[1]
+                    sniffed = True
+                    nbytes = len(first)
+                    if first:
+                        yield first
+                async for chunk in ait:
+                    nbytes += len(chunk)
                     if not sniffed:
                         sniffed = True
                         buf += chunk
                         if buf[:8] == b"\x89PNG\r\n\x1a\n":
                             # PNG 伪装分片：收齐后剥壳再发，退出流式改缓冲路径
-                            async for rest in r.aiter_bytes(64 * 1024):
+                            async for rest in ait:
+                                nbytes += len(rest)
                                 buf += rest
                             try:
                                 import quality as _q
@@ -7004,17 +8788,23 @@ async def hls_seg(mg: str, request: Request):
                     await r.aclose()
                 except Exception:
                     pass
-                # 记录该线真实分片下载耗时（整段流式完成时刻）
+                # 仅记录实际播放吞吐用于诊断，不参与自动选线或固定线切换。
                 if _tog and _tline and not _is_pansou_line_name(_tline):
                     try:
                         linepredict.record_seg(
-                            _tog, _tidx, _tline, time.monotonic() - _t0)
+                            _tog, _tidx, _tline, time.monotonic() - _t0,
+                            nbytes=nbytes)
                     except Exception:
                         pass
 
-        hs = _safe_response_headers(r.headers, {"content-security-policy"})
+        hs = _segment_response_headers(request, r.headers, {"content-security-policy"})
         hs["Access-Control-Allow-Origin"] = "*"
-        hs.pop("content-length", None)  # 剥 PNG 壳后长度可能变化，用分块传输
+        if _client_of(request).kind == clientmod.IOS:
+            # 已完成首块嗅探且不会变换字节，可安全保留上游实体长度。
+            if r.headers.get("content-length"):
+                hs["Content-Length"] = r.headers["content-length"]
+        else:
+            hs.pop("content-length", None)  # 旧 PNG 嗅探路径可能改变长度
         hs.setdefault("Content-Type", "video/mp2t")
         if r.status_code in _RETRY_STATUS:
             _log.warning("seg upstream %s %s", r.status_code,
@@ -7022,7 +8812,7 @@ async def hls_seg(mg: str, request: Request):
         return StreamingResponse(_stream_seg(),
                                  status_code=r.status_code, headers=hs)
 
-    body = r.content
+    body = _presniff_body if _presniff_body is not None else r.content
     # 服务端解密 AES-128 HLS 分片：m3u8 已移除 EXT-X-KEY，这里把密文 TS 解成纯 TS，
     # 并强制按完整 200 内容返回（密文 206 不能直接解密/拼接）。
     decrypt_resp_status = r.status_code
@@ -7039,8 +8829,8 @@ async def hls_seg(mg: str, request: Request):
                     decrypt_resp_status = 200
         except Exception as exc:
             _log.warning("seg decrypt fail: %s", type(exc).__name__)
-    ctype = r.headers.get("content-type", "")
-    unwrapped = False
+    ctype = "video/mp2t" if _presniff_unwrapped else r.headers.get("content-type", "")
+    unwrapped = _presniff_unwrapped
     # 部分源把真实 TS 分片伪装成「1×1 PNG 头 + TS」。剥掉 PNG 外壳
     # 还原成纯 TS，飞牛播放器才能正常解码（通用兼容，对所有源生效）
     if body[:8] == b"\x89PNG\r\n\x1a\n":
@@ -7058,9 +8848,15 @@ async def hls_seg(mg: str, request: Request):
         # 已在服务端解密并返回完整纯 TS：旧的 Range/content-range 必须移除，
         # 否则严格客户端会因 200 + Content-Range/Accept-Ranges 语义矛盾拒绝该分片。
         drop.update({"content-range", "accept-ranges"})
+        if _client_of(request).kind == clientmod.IOS:
+            drop.add("etag")
     if unwrapped:
         drop.add("content-type")
-    h = _safe_response_headers(r.headers, drop)
+        if _client_of(request).kind == clientmod.IOS:
+            # PNG 剥壳后字节与上游 ETag/Range 不再对应，必须按新的完整实体返回。
+            drop.update({"etag", "content-range", "accept-ranges"})
+            decrypt_resp_status = 200
+    h = _segment_response_headers(request, r.headers, drop)
     h["Access-Control-Allow-Origin"] = "*"
     h["Content-Length"] = str(len(body))
     if unwrapped or "content-type" not in {k.lower() for k in h}:
@@ -7087,6 +8883,10 @@ async def hls_compact(mg: str, request: Request):
     # 网盘 CDN 分片必须带登录 Cookie（裸取 412），按域名兜底注入
     if request.headers.get("range"):
         fwd["Range"] = request.headers["range"]
+    if _client_of(request).kind == clientmod.IOS:
+        for name in ("if-range", "if-none-match"):
+            if request.headers.get(name):
+                fwd[name] = request.headers[name]
     try:
         r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0)
     except Exception as exc:  # noqa: BLE001
@@ -7094,19 +8894,63 @@ async def hls_compact(mg: str, request: Request):
         return Response("seg fail", status_code=502)
     body = r.content
     ctype = r.headers.get("content-type", "")
+    unwrapped = False
     if body[:8] == b"\x89PNG\r\n\x1a\n":
         try:
             import quality
             payload, _ = quality._unwrap_segment(body)
             if payload is not body:
                 body, ctype = payload, "video/mp2t"
+                unwrapped = True
         except Exception:
             pass
-    h = _safe_response_headers(r.headers, {"content-security-policy"})
+    drop = {"content-security-policy"}
+    response_status = r.status_code
+    if unwrapped and _client_of(request).kind == clientmod.IOS:
+        drop.update({"etag", "content-range", "accept-ranges"})
+        response_status = 200
+    h = _segment_response_headers(request, r.headers, drop)
     h["Access-Control-Allow-Origin"] = "*"
     h["Content-Length"] = str(len(body))
     h.setdefault("Content-Type", ctype or "video/mp2t")
-    return Response(content=body, status_code=r.status_code, headers=h)
+    return Response(content=body, status_code=response_status, headers=h)
+
+
+async def _serve_hls_short(mg: str | None, sid: str, request: Request):
+    """从短 ID 恢复原端点；旧路径额外校验其中的 media guid。"""
+    hit = hls_short.get_segment(sid)
+    if (not hit or (mg is not None and hit[0] != mg)
+            or hit[1] not in ("seg", "hls")):
+        return Response("expired", status_code=404,
+                        headers={"Cache-Control": "no-store"})
+    mapped_mg, kind, query = hit
+    endpoint = "seg" if kind == "seg" else "hls"
+    path = f"{ONLINE_PREFIX}/{mapped_mg}/{endpoint}"
+    scope = dict(request.scope)
+    scope["path"] = path
+    scope["raw_path"] = path.encode("utf-8")
+    scope["query_string"] = query.encode("utf-8")
+    scope["path_params"] = {"mg": mapped_mg}
+    # 保留中间件写入的播放上下文，同时让 URL/query 按原分片解析。
+    state = getattr(request.state, "_state", None)
+    if state is not None:
+        scope["state"] = state
+    forwarded = Request(scope, receive=request.receive)
+    if kind == "seg":
+        return await hls_seg(mapped_mg, forwarded)
+    return await hls_compact(mapped_mg, forwarded)
+
+
+@app.get(f"{ONLINE_PREFIX}/seg/{{sid}}.ts")
+async def hls_short_seg_root(sid: str, request: Request):
+    """社区新版 iOS 契约：目标 guid 仅保存在服务端短 ID 映射中。"""
+    return await _serve_hls_short(None, sid, request)
+
+
+@app.get(f"{ONLINE_PREFIX}/{{mg}}/seg/{{sid}}.ts")
+async def hls_short_seg(mg: str, sid: str, request: Request):
+    """兼容本轮改动前已经下发的带 guid 短链。"""
+    return await _serve_hls_short(mg, sid, request)
 
 
 # ------------------------------------------------------------- 海报代理
@@ -7140,6 +8984,29 @@ def _decode_poster_tok(tok: str) -> tuple[str, str, int | None, int | None]:
     return url, pan_label, grade, speed
 
 
+# 字节 novel-pic 图床：红果 human/comic/ai 分类回的是 reading-sign.fqnovelpic.com
+# 签名 HEIC 封面（带 x-expires/x-signature）——Web 端无法渲染 HEIC，签名到期还会
+# 403。同一 novel-pic id 搬到 novel.byteimg.com 主机 + ~tplv-shrink 即得无签名、
+# 永久有效的 JPEG（实测 p3/p6 可用、p9 403；直接改 fqnovelpic 后缀为 .jpeg 会 403，
+# 因签名绑定 .heic 路径）。short 分类本就是 byteimg JPEG，不受影响。
+_FQNOVEL_PIC_RE = re.compile(
+    r"^https?://[^/]*fqnovelpic\.com/novel-pic/([0-9A-Za-z]+)")
+
+
+def _normalize_poster_url(url: str) -> str:
+    """把签名 HEIC 的 novel-pic 封面改写为无签名 byteimg JPEG；其它图床原样返回。
+
+    在海报回源前调用，故已缓存 brief（token 内仍是旧 fqnovelpic URL）也立即生效，
+    无需等页缓存过期，且对 Web/iOS/TV 统一。"""
+    if not url or "fqnovelpic.com" not in url:
+        return url
+    m = _FQNOVEL_PIC_RE.match(url)
+    if not m:
+        return url
+    return (f"https://p3-novel.byteimg.com/novel-pic/{m.group(1)}"
+            "~tplv-shrink:640:0.image")
+
+
 def _poster_fallback() -> Response:
     svg = """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">
   <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -7169,17 +9036,41 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
                         host: str):
     """海报回源带一次短重试：直连出现连接级异常时，用全新短生命周期客户端再取一次，
     避免偶发 ConnectTimeout/ReadError 直接把整面海报墙变成占位图。正常 HTTP 错误不重试。"""
+    r = None
     try:
-        return await _poster_http(request).get(url, headers=headers)
+        r = await _poster_http(request).get(url, headers=headers)
+        if r.status_code == 200:
+            return r
+        if host != "image.tmdb.org":
+            return r
     except _POSTER_NETWORK_ERRORS as first:
         _log.info("poster retry host=%s err=%s", host, type(first).__name__)
         try:
             # netutil 复用既有“直连失败按主机自动切代理”能力；未配置代理时
             # 也相当于一条全新直连，能避开失效连接/连接池中的异常连接。
             async with netutil.async_client(timeout=12.0) as cli:
-                return await cli.get(url, headers=headers)
+                r = await cli.get(url, headers=headers)
+                if r.status_code == 200 or host != "image.tmdb.org":
+                    return r
         except Exception:
-            raise first
+            if host != "image.tmdb.org":
+                raise first
+    # TMDB 官方图床直连被 DNS/路由阻断时，复用用户已配置的持久代理；
+    # 目标仍是 image.tmdb.org 原始 URL，不改图床、不用第三方镜像。
+    if host == "image.tmdb.org":
+        try:
+            px = str(config.get().get("source_proxy")
+                     or config.get().get("update_proxy") or "").strip()
+            if px:
+                async with httpx.AsyncClient(proxy=px, trust_env=False,
+                                             timeout=12.0) as cli:
+                    return await cli.get(url, headers=headers)
+        except Exception:
+            pass
+    # 非 TMDB 图床保持原回退语义；TMDB 所有通道失败时让调用方回占位。
+    if r is not None:
+        return r
+    raise RuntimeError("poster fetch failed")
 
 
 async def _serve_online_poster(tok_path: str, request: Request) -> Response:
@@ -7198,6 +9089,8 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     want_landscape = request.query_params.get("crop", "") in ("16x9", "1", "landscape")
     if not u.startswith("http"):
         return _poster_fallback()
+    # 签名 HEIC 封面（红果 human/comic/ai）→ 无签名 byteimg JPEG，Web 可渲染且不过期。
+    u = _normalize_poster_url(u)
     want_badge = bool(pan_label) or health_grade is not None
     headers = {"User-Agent": "Mozilla/5.0"}
     host = urllib.parse.urlsplit(u).netloc.lower()
@@ -7440,12 +9333,49 @@ async def ext_cache_clear(request: Request):
             "msg": "已清除：" + "、".join(done) + ("，服务重启中" if need_restart else "")}
 
 
+def _schedule_takeover_disable() -> None:
+    """在独立 systemd 单元中停服，避免本进程随请求一起被终止。"""
+    import shutil
+    import subprocess
+
+    if not shutil.which("systemd-run") or not shutil.which("systemctl"):
+        raise RuntimeError("当前系统不支持 systemd 服务管理")
+    cmd = [
+        "systemd-run", "--no-block", "--unit", "fnmedia-ext-disable", "--collect",
+        "--description", "fnmedia-ext disable takeover",
+        "--property=Type=oneshot", "/bin/sh", "-c",
+        "sleep 2 && exec systemctl disable --now fnmedia-ext.service",
+    ]
+    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=10)
+
+
+@app.post("/v/api/ext/takeover/disable")
+async def ext_takeover_disable(request: Request):
+    """显式关闭接管；supervise 退出时负责恢复官方 socket。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if request.headers.get("x-fnmedia-admin") != "1" or body.get("confirm") is not True:
+        return JSONResponse({"ok": False, "code": 403,
+                             "msg": "需要在管理页显式确认后才能关闭接管"},
+                            status_code=403)
+    try:
+        await asyncio.to_thread(_schedule_takeover_disable)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "code": 503,
+                             "msg": f"调度关闭接管失败：{exc}"},
+                            status_code=503)
+    return {"ok": True, "accepted": True, "restore": "app_center"}
+
+
 @app.get("/v/api/ext/status")
 async def ext_status(request: Request):
     overrides = config.get().get("source_priority") or {}
     priorities = {s["id"]: providers.source_priority(s, overrides)
                   for s in config.all_sources()}
     return {"ok": True,
+            "takeover_active": True,
             "config": {k: v for k, v in config.get().items() if k != "admin_token"},
             "source_priority": priorities,
             "cached_titles": len(store._titles),
@@ -7464,6 +9394,55 @@ async def ext_update_check(request: Request):
 @app.get("/v/api/ext/update/status")
 async def ext_update_status(request: Request):
     return updater.status()
+
+
+@app.post("/v/api/ext/update/channel")
+async def ext_update_channel(request: Request):
+    """切换更新通道（stable=正式版 / beta=含预发布）并立即按新通道重新检查。
+    Moo 商店始终只推正式版；beta 通道由本更新器直连 GitHub Release 提供。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    ch = str(body.get("channel", "")).strip().lower()
+    if ch not in ("stable", "beta"):
+        return JSONResponse({"code": 400, "msg": "channel 须为 stable 或 beta"},
+                            status_code=400)
+    if config.get().get("update_channel") != ch:
+        config.save({"update_channel": ch})
+    return await updater.check(force=True)
+
+
+@app.get("/v/api/ext/tmdb/test")
+async def ext_tmdb_test(request: Request):
+    """测试 TMDB 连接与 key 有效性（官方 API 搜索一部已知影片）。"""
+    import tmdb
+    if not tmdb._key():
+        return {"code": 1, "msg": "未配置 TMDB API Key"}
+    res = await asyncio.to_thread(tmdb._get, "/search/movie",
+                                  {"query": "Inception"})
+    if res and res.get("results"):
+        return {"code": 0, "msg": "TMDB 连接正常",
+                "enabled": tmdb.enabled()}
+    return {"code": 1, "msg": "TMDB 连接失败或 Key 无效"}
+
+
+@app.get("/v/api/ext/douban/test")
+async def ext_douban_test(request: Request):
+    """测试豆瓣移动公开接口（免 Key，仅官方 subject_suggest）。"""
+    import douban
+    import urllib.parse
+
+    def _test():
+        with douban._new_client() as cli:
+            return douban._get(
+                cli, douban._SUGGEST + "?" + urllib.parse.urlencode(
+                    {"q": "Inception"}), "https://movie.douban.com/")
+    rows = await asyncio.to_thread(_test)
+    if isinstance(rows, list) and rows:
+        return {"code": 0, "msg": "豆瓣连接正常（免 Key）",
+                "enabled": douban.enabled()}
+    return {"code": 1, "msg": "豆瓣连接失败"}
 
 
 @app.post("/v/api/ext/update/now")
@@ -7703,7 +9682,9 @@ async def ext_set_config(request: Request):
         "prewarm_mode",
         "direct_play_enabled", "direct_play_probe",
         "pan_cache_cleanup_enabled", "pan_cache_ttl_hours",
-        "update_proxy",
+        "pan_cache_cleanup_interval_hours",
+        "update_proxy", "update_channel",
+        "tmdb_enabled", "tmdb_api_key", "tmdb_libs", "douban_enabled",
     }
     patch = {k: v for k, v in body.items() if k in allowed}
     if "prewarm_mode" in patch:
@@ -7738,6 +9719,28 @@ async def ext_set_config(request: Request):
     if "update_proxy" in patch:
         pu = str(patch["update_proxy"]).strip()[:300]
         patch["update_proxy"] = pu if re.match(r"^(https?|socks5h?)://", pu) else ""
+    if "update_channel" in patch:
+        ch = str(patch["update_channel"]).strip().lower()
+        if ch in ("stable", "beta"):
+            patch["update_channel"] = ch
+        else:
+            patch.pop("update_channel", None)
+    if "tmdb_enabled" in patch:
+        patch["tmdb_enabled"] = bool(patch["tmdb_enabled"])
+    if "douban_enabled" in patch:
+        patch["douban_enabled"] = bool(patch["douban_enabled"])
+    if "tmdb_api_key" in patch:
+        tk = str(patch["tmdb_api_key"]).strip()[:64]
+        patch["tmdb_api_key"] = tk if re.match(r"^[0-9a-fA-F]{32}$", tk) or tk == "" else ""
+    if "tmdb_libs" in patch:
+        # TMDB 识别库白名单：字符串数组（库类型或具体库键）；非法输入忽略该项。
+        # 空数组合法=所有库都不识别；后期管理页按库开关写这里。
+        vl = patch["tmdb_libs"]
+        if isinstance(vl, list):
+            patch["tmdb_libs"] = [str(x).strip()[:80] for x in vl
+                                  if isinstance(x, str) and str(x).strip()][:200]
+        else:
+            patch.pop("tmdb_libs", None)
     if "pan_cache_ttl_hours" in patch:
         try:
             # 允许 1 小时 ~ 30 天
@@ -7748,6 +9751,13 @@ async def ext_set_config(request: Request):
     if "pan_cache_cleanup_enabled" in patch:
         patch["pan_cache_cleanup_enabled"] = bool(
             patch["pan_cache_cleanup_enabled"])
+    if "pan_cache_cleanup_interval_hours" in patch:
+        try:
+            # 定时清理间隔：1 小时 ~ 7 天
+            patch["pan_cache_cleanup_interval_hours"] = max(
+                1, min(168, int(float(patch["pan_cache_cleanup_interval_hours"]))))
+        except (TypeError, ValueError):
+            patch.pop("pan_cache_cleanup_interval_hours", None)
     for _bk in ("direct_play_enabled", "direct_play_probe",
                 "browse_fill_lines_enabled"):
         if _bk in patch:
@@ -7786,7 +9796,7 @@ async def ext_set_config(request: Request):
 
 @app.post("/v/api/ext/subscription-proxy")
 async def ext_set_subscription_proxy(request: Request):
-    """设置/清空「仅拉取订阅资源」的代理（订阅配置/spider jar/DRPY脚本）。
+    """设置/清空「仅拉取订阅资源」的代理（订阅配置与 DRPY JavaScript 规则）。
 
     播放、搜索、CMS 探测不走此代理。body: {"proxy":"http://user:pass@host:port"或""}
     会即时保存并用该代理探测一次（拉一个轻量 URL），返回连通结果。
@@ -7803,7 +9813,7 @@ async def ext_set_subscription_proxy(request: Request):
         try:
             import httpx as _httpx
             with _httpx.Client(trust_env=False, verify=False, timeout=12,
-                               proxy=px) as cli:
+                               **subfetch._proxy_kwargs(px)) as cli:
                 rr = cli.get("https://www.gstatic.com/generate_204")
                 test_ok = rr.status_code in (200, 204)
                 test_msg = f"HTTP {rr.status_code}"
@@ -7953,6 +9963,8 @@ async def ext_source_loose(request: Request):
 
 
 
+
+
 @app.post("/v/api/ext/source/delete")
 async def ext_source_delete(request: Request):
     body = await request.json()
@@ -7982,6 +9994,15 @@ async def ext_source_test(request: Request):
             return JSONResponse({"code": 404, "msg": "源不存在"}, status_code=404)
         api = src["api"]
     keyword = (body.get("keyword") or "庆余年").strip()
+    if src and config._is_android_source(src):
+        return {"code": 0, "msg": "", "data": {
+            "ok": False, "skipped": True, "error": "安卓运行时已移除，该源不可测试"}}
+    if src and src.get("drpy"):
+        return {"code": 0, "msg": "", "data": {
+            "ok": False, "skipped": True, "error": "DRPY 请在「订阅与 JS 源」使用批量探活"}}
+    if src and src.get("catvod"):
+        return {"code": 0, "msg": "", "data": {
+            "ok": False, "skipped": True, "error": "小雅请在「网盘与小雅」使用连接测试"}}
     result = await providers.probe_source(api, keyword=keyword, source=src)
     return {"code": 0, "msg": "", "data": result}
 
@@ -7989,21 +10010,32 @@ async def ext_source_test(request: Request):
 @app.post("/v/api/ext/source/test-all")
 async def ext_source_test_all(request: Request):
     """并发探测全部源，返回 [{id,name,...result}]（对齐 v0.2.42 管理台）。"""
+    sem = asyncio.Semaphore(4)  # 有界并发，避免一次性打爆多个源站
+
     async def one(s):
-        try:
-            r = await providers.probe_source(
-                s["api"], keyword="庆余年", source=s)
-            if not isinstance(r, dict):
-                r = {}
-            r.update(id=s["id"], name=s["name"],
-                     enabled=bool(s.get("enabled")),
-                     builtin=bool(s.get("builtin")))
-            return r
-        except Exception:
-            return {"id": s.get("id"), "name": s.get("name"),
-                    "ok": False, "error": "探测异常",
-                    "enabled": bool(s.get("enabled")),
-                    "builtin": bool(s.get("builtin"))}
+        async with sem:
+            try:
+                r = None
+                if config._is_android_source(s):
+                    r = {"ok": False, "skipped": True, "error": "安卓源不可用"}
+                elif s.get("drpy"):
+                    r = {"ok": False, "skipped": True, "error": "请使用 DRPY 批量探活"}
+                elif s.get("catvod"):
+                    r = {"ok": False, "skipped": True, "error": "请使用小雅连接测试"}
+                if r is None:
+                    r = await providers.probe_source(
+                        s["api"], keyword="庆余年", source=s)
+                if not isinstance(r, dict):
+                    r = {}
+                r.update(id=s["id"], name=s["name"],
+                         enabled=bool(s.get("enabled")),
+                         builtin=bool(s.get("builtin")))
+                return r
+            except Exception:
+                return {"id": s.get("id"), "name": s.get("name"),
+                        "ok": False, "error": "探测异常",
+                        "enabled": bool(s.get("enabled")),
+                        "builtin": bool(s.get("builtin"))}
     results = await asyncio.gather(
         *[one(s) for s in config.all_sources()], return_exceptions=True)
     out = [r for r in results if isinstance(r, dict)]
@@ -8038,8 +10070,9 @@ async def ext_source_health_check(request: Request):
                      "elapsed_ms": 0, "count": 0, "sample": "",
                      "error": type(exc).__name__, "hit": "", "tried": []}
             sk = sourcehealth.source_key_of(s.get("id"), s) or s.get("id", "")
-            # 回写源健康：失效累计失败（达阈值熔断），有效则清零失败计数
-            if sk:
+            # 回写源健康：仅明确的有效/失效才累计；可访问但无基准热门命中
+            # （alive=None）不进入播放熔断，避免误伤小众正常源。
+            if sk and r.get("alive") is not None:
                 sourcehealth.record(sk, bool(r.get("alive")),
                                     (r.get("elapsed_ms") or 0) / 1000.0)
             return {
@@ -8058,6 +10091,35 @@ async def ext_source_health_check(request: Request):
         "dead": len(results) - alive_n,
         "keywords": list(providers.PROBE_HOT_KEYWORDS),
         "results": results}}
+
+
+@app.post("/v/api/ext/source/probe/start")
+async def ext_source_probe_start(request: Request):
+    """启动可取消的 CMS 源批量探活（默认并发 4，实时进度）。"""
+    import source_probe as _probe
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        concurrency = max(1, min(8, int(body.get("concurrency") or 4)))
+    except (TypeError, ValueError):
+        concurrency = 4
+    targets = [s for s in config.all_sources() if _is_pure_cms(s)]
+    return {"code": 0, "msg": "", "data": await _probe.start(
+        targets, concurrency=concurrency)}
+
+
+@app.get("/v/api/ext/source/probe/status")
+async def ext_source_probe_status():
+    import source_probe as _probe
+    return {"code": 0, "msg": "", "data": _probe.status()}
+
+
+@app.post("/v/api/ext/source/probe/cancel")
+async def ext_source_probe_cancel():
+    import source_probe as _probe
+    return {"code": 0, "msg": "", "data": _probe.cancel()}
 
 
 def _is_pure_cms(s: dict) -> bool:
@@ -8131,19 +10193,6 @@ async def ext_source_import_file(request: Request):
     return {"code": 0, "msg": "", "data": {"added": added, "skipped": skipped,
                                             "ignored_noncms": noncms}}
 
-
-
-async def ext_source_test_all(request: Request):
-    """并发探测全部源，返回 [{id,name,...result}]。"""
-    async def one(s):
-        r = await providers.probe_source(s["api"], source=s)
-        r.update(id=s["id"], name=s["name"], enabled=bool(s.get("enabled")),
-                 builtin=bool(s.get("builtin")))
-        return r
-    results = await asyncio.gather(*[one(s) for s in config.all_sources()],
-                                   return_exceptions=True)
-    out = [r for r in results if isinstance(r, dict)]
-    return {"code": 0, "msg": "", "data": out}
 
 
 @app.post("/v/api/ext/source/import-tvbox")
@@ -8246,22 +10295,18 @@ async def ext_import_tvbox(request: Request):
 async def ext_import_subscription(request: Request):
     """统一导入 TVBox / 影视仓 / OK影视 订阅（一个入口，自动分类、导入即可用）。
 
-    入参：{url?} 或 {text?}，可选 standalone（CMS 源是否同时作独立媒体库）、
-    enable_guard（True/False/"smart"，默认 "smart"：安全加固源自动启用、
-    P2P/磁力/云盘/需外部配置的风险源导入但默认关）。
+    入参：{url?} 或 {text?}，可选 standalone（CMS 源是否同时作独立媒体库）
+    与订阅刷新周期。旧客户端传入的 enable_guard 仅为兼容而忽略。
 
-    一份订阅一次解析，按运行时分流：
-      - 标准苹果CMS（type 0/1）：轻量探测通过后加入自定义源，立即可搜可播；
-      - csp_*Guard 加固源：写入私有 imported.json 并同步进源底表（仅完整版）；
-      - 其余爬虫 / 网盘 / 直播：跳过并给出原因。
-    返回分类报告 + 加固运行时就绪状态（未就绪时引导一键部署，源仍已登记）。
+    一份订阅一次解析，按当前主线支持的运行时分流：
+      - 标准苹果CMS（type 0/1）与 T4：按既有流程登记/探测；
+      - 远程 DRPY JS：由本地 Node 运行时执行，不依赖安卓；
+      - csp_*Guard 与普通 csp_ jar：主线已无安卓运行时，只返回识别报告，
+        不写库、不启用、不下载 jar，也不探测或启动安卓运行时。
     """
     import tvbox as tvboxmod
     body = await request.json()
     standalone = bool(body.get("standalone"))
-    enable_guard = body.get("enable_guard", "smart")
-    if enable_guard not in (True, False, "smart"):
-        enable_guard = "smart"
 
     try:
         if body.get("builtin"):
@@ -8288,7 +10333,7 @@ async def ext_import_subscription(request: Request):
                                 status_code=400)
     except Exception as exc:
         return JSONResponse({"code": 502,
-                             "msg": f"获取/解析订阅失败：{type(exc).__name__}"},
+                             "msg": f"获取/解析订阅失败：{type(exc).__name__}: {str(exc)[:200]}"},
                             status_code=502)
 
     # 合并订阅自带的 m3u8 去广告规则（TVBox/OK影视 Pro rules），去重持久化
@@ -8305,7 +10350,6 @@ async def ext_import_subscription(request: Request):
     guard_sites = groups["guard"]
     csp_items = groups.get("csp", [])
     drpy_items = groups.get("drpy", [])
-    jar_url_global = groups.get("jar_url", "")
     skipped = list(groups["skipped"])
 
     # ---------- 苹果 CMS：并发探测，通过即加入并启用 ----------
@@ -8346,19 +10390,36 @@ async def ext_import_subscription(request: Request):
                    for x in skipped):
             skipped.append({"name": nm, "reason": "探测不可达"})
 
-    # ---------- csp_*Guard 加固源（仅完整私有构建） ----------
-    guard_report = None
-    runtime = None
+    # ---------- 安卓依赖源：只报告，不接入 ----------
+    # Guard 与普通 csp_ 都必须由 Android 执行。主线已移除该运行时，不能再把
+    # 这些源登记成“已启用但无数据”的死源，也不能在导入/自动刷新时下载 jar。
+    def _unsupported_android_report(items: list[dict]) -> dict | None:
+        if not items:
+            return None
+        report_items = [{
+            "key": str(s.get("key") or s.get("api") or ""),
+            "name": str(s.get("name") or s.get("key") or "未命名"),
+            "enabled": False,
+            "reason": "主线已移除安卓运行时",
+        } for s in items]
+        return {"skipped_runtime": True, "added": 0, "updated": 0,
+                "enabled_count": 0, "items": report_items}
 
-    # ---------- 普通 csp_ 爬虫 与 远程 drpyS（仅完整私有构建） ----------
-    csp_report = None
+    guard_report = _unsupported_android_report(guard_sites)
+    csp_report = _unsupported_android_report(csp_items)
+    runtime = ({"feature": False, "ready": False, "reason": "主线已移除安卓运行时"}
+               if guard_sites or csp_items else None)
     drpy_report = None
 
-    if cms_added or t4_report["added"] or (guard_report and guard_report.get("enabled_count")) \
-            or (csp_report and csp_report.get("added")) \
-            or (drpy_report and drpy_report.get("added")):
+    if cms_added or t4_report["added"] or (drpy_report and drpy_report.get("added")):
         _search_cache.clear(); _AGG_CACHE.clear()
         _schedule_routes_refresh()
+
+    sub_url = str(body.get("url") or "").strip()
+    if sub_url:
+        import subscriptions as _subs
+        _subs.register(sub_url, name=str(body.get("name") or ""),
+                       refresh_days=body.get("refresh_days", 1))
 
     return {"code": 0, "msg": "", "data": {
         "scanned": len(raw_sites),
@@ -8369,6 +10430,8 @@ async def ext_import_subscription(request: Request):
             "added": len(cms_added),
             "added_names": cms_added,
             "duplicate": cms_dup,
+            "probe_truncated": max(0, len(cms_cands) - 80),
+            "add_truncated": max(0, len(cms_cands) - 60),
         },
         "guard": guard_report,
         "csp": csp_report,
@@ -8378,6 +10441,38 @@ async def ext_import_subscription(request: Request):
         "skipped_detail": skipped[:60],
         "ad_rules_added": ad_rules_added,
     }}
+
+
+@app.get("/v/api/ext/subscriptions")
+async def ext_subscriptions_list():
+    import subscriptions as _subs
+    return {"code": 0, "msg": "", "data": _subs.list_subscriptions()}
+
+
+@app.post("/v/api/ext/subscriptions/refresh-days")
+async def ext_subscriptions_refresh_days(request: Request):
+    import subscriptions as _subs
+    body = await request.json()
+    url = str(body.get("url") or "").strip()
+    if not url:
+        return JSONResponse({"code": 400, "msg": "缺少 url", "data": None},
+                            status_code=400)
+    return {"code": 0, "msg": "", "data": _subs.set_refresh_days(
+        url, body.get("refresh_days", 0))}
+
+
+@app.post("/v/api/ext/subscriptions/refresh")
+async def ext_subscriptions_refresh_now():
+    import subscriptions as _subs
+    # 与后台调度共用同一导入路径；手动成功会清除失败暂停状态。
+    async def _refresh(url: str):
+        class _Req:
+            async def json(self):
+                return {"url": url}
+        resp = await ext_import_subscription(_Req())
+        if resp.get("code") != 0:
+            raise RuntimeError(resp.get("msg") or "订阅刷新失败")
+    return {"code": 0, "msg": "", "data": await _subs.refresh_due(_refresh)}
 
 
 @app.get("/v/api/ext/adfilter/status")

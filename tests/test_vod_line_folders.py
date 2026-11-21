@@ -6,7 +6,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from starlette.requests import Request
 
@@ -50,7 +50,7 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         guids = [episode_guid("og", "", i) for i in range(8)]
-        appmod.history.delete(guids)
+        appmod.history.delete(guids + ["og"])
 
     def test_resume_index_and_play_info_locate_exact_episode_and_ts(self):
         all_eg = [episode_guid("og", "", i) for i in range(8)]
@@ -81,6 +81,195 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
         # Web 端多集内容为 Episode 形状（显示选集入口）；续播定位不受影响
         self.assertEqual(data["type"], "Episode")
 
+    def test_ios_tv_model_carries_watched_ts_and_runtime_for_resume(self):
+        # App/TV（Flutter）固定线路走 TV 模型，起播定位读 item.watched_ts/runtime；
+        # 若这两个字段为 0 而只有外层 ts，移动端会从头播放。
+        all_eg = [episode_guid("og", "", i) for i in range(8)]
+        appmod.history.set_position(all_eg[4], 2130, 2830)
+        with patch.object(appmod.store, "get_title_by_guid", return_value=self.brief), \
+                patch.object(appmod.store, "tv_episode_guids", return_value=all_eg), \
+                patch.object(appmod.store, "get_episode",
+                             side_effect=lambda g: {
+                                 "index": all_eg.index(g), "ep_guid": g,
+                                 "online_guid": "og", "season_guid": "season",
+                                 "title": self.brief["title"],
+                                 "ep_title": f"第{all_eg.index(g)+1}集"}
+                             if g in all_eg else None), \
+                patch.object(appmod.store, "resolve_episode",
+                             side_effect=lambda og, line, idx: target(line, idx)), \
+                patch.object(appmod.store, "list_episodes",
+                             side_effect=lambda og, line=None: self.brief["lines"][line]):
+            line_guid = appmod._line_item_guid("og", "lzi::lzm3u8", 4)
+            response = appmod._vod_play_info(
+                line_guid, clientmod.Client(kind="ios"))
+        data = json.loads(response.body)["data"]
+        item = data["item"]
+        self.assertEqual(data["type"], "TV")
+        self.assertEqual(data["ts"], 2130)
+        # Flutter 定位字段必须带续播点（秒）与非零时长（分钟）
+        self.assertEqual(item["watched_ts"], 2130)
+        self.assertEqual(item["ts"], 2130)
+        self.assertGreater(item["duration"], 2130)
+        self.assertGreaterEqual(item["runtime"], 1)
+
+    def test_explicit_episode_guid_is_not_overridden_by_latest_snapshot(self):
+        # 原生自动连播会请求“下一集”的 line-item guid；即使最近观看记录停在第2集，
+        # 也不能把显式第6集再改回第2集，否则连播/手动选集都会错集。
+        all_eg = [episode_guid("og", "", i) for i in range(8)]
+        appmod.history.record({"item_guid": all_eg[1], "ts": 500}, snapshot={
+            "guid": "og", "title": self.brief["title"], "type_name": self.brief["type_name"],
+            "_ep_index": 1, "_ep_guid": all_eg[1], "lines": {}})
+        with patch.object(appmod.store, "get_title_by_guid", return_value=self.brief), \
+                patch.object(appmod.store, "get_episode",
+                             side_effect=lambda g: {
+                                 "index": all_eg.index(g), "ep_guid": g,
+                                 "online_guid": "og", "season_guid": "season",
+                                 "title": self.brief["title"],
+                                 "ep_title": f"第{all_eg.index(g)+1}集"}
+                             if g in all_eg else None), \
+                patch.object(appmod.store, "resolve_episode",
+                             side_effect=lambda og, line, idx: target(line, idx)), \
+                patch.object(appmod.store, "list_episodes",
+                             side_effect=lambda og, line=None: self.brief["lines"][line]):
+            line_guid = appmod._line_item_guid("og", "lzi::lzm3u8", 5)
+            response = appmod._vod_play_info(
+                line_guid, clientmod.Client(kind="web"))
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["guid"], all_eg[5])
+        self.assertEqual(data["item"]["episode_number"], 6)
+
+    def test_finished_previous_episode_resume_targets_next_at_zero(self):
+        # 自动连播/从整部剧恢复时，上一集达到95%后应定位下一集且 ts=0。
+        all_eg = [episode_guid("og", "", i) for i in range(8)]
+        appmod.history.set_position(all_eg[0], 950, 1000)
+        target_eg, resume_ts = appmod.history.resume_episode(all_eg)
+        self.assertEqual(target_eg, all_eg[1])
+        self.assertEqual(resume_ts, 0)
+
+    def test_finished_latest_snapshot_does_not_block_global_next_episode(self):
+        # 普通CMS/T4之外的全局入口也不能把已看完的最近快照当作续播目标。
+        all_eg = [episode_guid("og", "", i) for i in range(8)]
+        appmod.history.record({"item_guid": all_eg[0], "ts": 950,
+                               "duration": 1000}, snapshot={
+            "guid": "og", "title": self.brief["title"],
+            "type_name": self.brief["type_name"], "_ep_index": 0,
+            "_ep_guid": all_eg[0], "lines": {}})
+        with patch.object(appmod.store, "get_title_by_guid", return_value=self.brief), \
+                patch.object(appmod.store, "tv_episode_guids", return_value=all_eg), \
+                patch.object(appmod.store, "get_episode",
+                             side_effect=lambda g: {
+                                 "index": all_eg.index(g), "ep_guid": g,
+                                 "online_guid": "og", "season_guid": "season",
+                                 "title": self.brief["title"],
+                                 "ep_title": f"第{all_eg.index(g)+1}集"}
+                             if g in all_eg else None):
+            info = appmod._online_play_info("og", MagicMock())
+        self.assertEqual(info["guid"], all_eg[1])
+        self.assertEqual(info["ts"], 0)
+        self.assertEqual((info.get("item") or {}).get("episode_number"), 2)
+
+    def test_explicit_next_episode_ignores_series_level_progress(self):
+        # 显式下一集只能继承本集自己的记录，不能把影片级旧进度套到新集。
+        all_eg = [episode_guid("og", "", i) for i in range(8)]
+        appmod.history.set_position("og", 950, 1000)
+        with patch.object(appmod.store, "get_title_by_guid", return_value=self.brief), \
+                patch.object(appmod.store, "get_episode",
+                             side_effect=lambda g: {
+                                 "index": all_eg.index(g), "ep_guid": g,
+                                 "online_guid": "og", "season_guid": "season",
+                                 "title": self.brief["title"],
+                                 "ep_title": f"第{all_eg.index(g)+1}集"}
+                             if g in all_eg else None), \
+                patch.object(appmod.store, "resolve_episode",
+                             side_effect=lambda og, line, idx: target(line, idx)), \
+                patch.object(appmod.store, "list_episodes",
+                             side_effect=lambda og, line=None: self.brief["lines"][line]):
+            response = appmod._vod_play_info(
+                appmod._line_item_guid("og", "lzi::lzm3u8", 5),
+                clientmod.Client(kind="web"))
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["guid"], all_eg[5])
+        self.assertEqual(data["item"]["episode_number"], 6)
+        self.assertEqual(data["ts"], 0)
+
+    def test_explicit_next_episode_snapshot_fallback_starts_at_zero(self):
+        # store 淘汰后也不能把上一集快照的 ts 带给显式下一集。
+        all_eg = [episode_guid("og", "", i) for i in range(8)]
+        appmod.history.record({"item_guid": all_eg[1], "ts": 950,
+                               "duration": 1000}, snapshot={
+            "guid": "og", "title": self.brief["title"],
+            "type_name": self.brief["type_name"], "_ep_index": 1,
+            "_ep_guid": all_eg[1],
+            "lines": {"lzi::lzm3u8": [{"title": "第02集",
+                        "url": "https://cdn.test/v2.m3u8", "direct": True,
+                        "headers": {}, "redirect": False}]}})
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod.store, "resolve_episode", return_value=None), \
+                patch.object(appmod.store, "get_episode", return_value=None):
+            response = appmod._vod_play_info(
+                appmod._line_item_guid("og", "lzi::lzm3u8", 5),
+                clientmod.Client(kind="web"))
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["guid"], all_eg[5])
+        self.assertEqual(data["item"]["episode_number"], 6)
+        self.assertEqual(data["ts"], 0)
+
+    def test_fixed_line_play_info_survives_store_eviction_via_snapshot(self):
+        # 复现真实故障：store 已淘汰该片，真机仍持复合 line-item guid 重进。
+        # 必须靠历史快照恢复正确的集与 ts，而不是返回 None 导致从头播放。
+        all_eg = [episode_guid("og", "", i) for i in range(8)]
+        appmod.history.record({"item_guid": all_eg[4], "ts": 1243}, snapshot={
+            "guid": "og", "title": self.brief["title"],
+            "type_name": self.brief["type_name"], "_ep_index": 4,
+            "_ep_guid": all_eg[4],
+            "lines": {"lzi::lzm3u8": [{"title": "第05集",
+                        "url": "https://cdn.test/v5.m3u8", "direct": True,
+                        "headers": {}, "redirect": False}]}})
+        line_guid = appmod._line_item_guid("og", "lzi::lzm3u8", 4)
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod.store, "resolve_episode", return_value=None), \
+                patch.object(appmod.store, "get_episode", return_value=None):
+            response = appmod._vod_play_info(
+                line_guid, clientmod.Client(kind="android"))
+        self.assertIsNotNone(response)
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["guid"], all_eg[4])
+        self.assertEqual(data["ts"], 1243)
+        self.assertEqual((data.get("item") or {}).get("episode_number"), 5)
+
+    def test_resume_duration_prevents_client_ts_clamp_to_zero(self):
+        # 飞牛 Web 起播用 e.ts > item.duration ? item.duration : e.ts 定位；
+        # item.duration=0 会把任何 ts>0 钳成 0 导致从头播放。
+        all_eg = [episode_guid("og", "", i) for i in range(8)]
+        appmod.history.record({"item_guid": all_eg[4], "ts": 1834,
+                                "duration": 0}, snapshot={
+            "guid": "og", "title": self.brief["title"],
+            "type_name": self.brief["type_name"], "_ep_index": 4,
+            "_ep_guid": all_eg[4],
+            "lines": {"lzi::lzm3u8": [{"title": "第05集",
+                        "url": "https://cdn.test/v5.m3u8", "direct": True,
+                        "headers": {}, "redirect": False}]}})
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod.store, "resolve_episode", return_value=None), \
+                patch.object(appmod.store, "get_episode", return_value=None):
+            info = appmod._online_play_info(all_eg[4], MagicMock())
+        self.assertEqual(info["ts"], 1834)
+        self.assertGreaterEqual((info.get("item") or {}).get("duration"), 1834)
+
+    def test_ensure_resume_duration_helper(self):
+        # ts>0 且 duration=0 时，兜底 duration 必须大于 ts，避免客户端钳成 0
+        info = {"ts": 1834, "item": {"duration": 0}}
+        out = appmod._ensure_resume_duration(info)
+        self.assertGreater(out["item"]["duration"], 1834)
+        # duration 已足够大时不改写
+        info2 = {"ts": 100, "item": {"duration": 2830}}
+        out2 = appmod._ensure_resume_duration(info2)
+        self.assertEqual(out2["item"]["duration"], 2830)
+        # ts=0 时不强制写入 duration
+        info3 = {"ts": 0, "item": {"duration": 0}}
+        out3 = appmod._ensure_resume_duration(info3)
+        self.assertEqual(out3["item"]["duration"], 0)
+
     def test_history_guid_normalization_collapses_line_identity(self):
         with patch.object(appmod.store, "get_title_by_guid", return_value=self.brief):
             line_guid = appmod._line_item_guid("og", "lzi::lzm3u8", 3)
@@ -100,6 +289,10 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
 class VodPansouCardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.b = brief(tv=True)
+        # PanSou 卡片顺序单独验证；小雅固定卡由 test_xiaoya_manual_line 覆盖。
+        xy_off = patch.object(appmod, "_xiaoya_available", return_value=False)
+        xy_off.start()
+        self.addCleanup(xy_off.stop)
 
     def test_pansou_card_only_when_available(self):
         # PanSou 不可用时不出网盘卡
@@ -131,6 +324,108 @@ class VodPansouCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(t["_pansou_manual"])
         self.assertEqual(t["online_guid"], "og")
 
+    def test_pansou_media_guid_reverse_lookup_unlocks_play_chain(self):
+        # 回归：网盘虚拟线的 media/video guid 是哈希，play/play、media/range、
+        # preset/main 都用它反查。修复前 _fixed_media_target 解析不出 → 透传官方
+        # invalid sign，网盘「搜索→转存→原画」触发链整条不启动。登记反查映射后
+        # 必须能还原网盘手动线目标。
+        from store import episode_guid, ep_media_guid, ep_video_guid
+        pl = "builtin-pansou::PanSou网盘高清"
+        eg = episode_guid("og", "", 0)
+        mg = ep_media_guid(eg, pl)
+        vg = ep_video_guid(eg, pl)
+        self.addCleanup(appmod._PANSOU_MEDIA_MAP.pop, mg, None)
+        self.addCleanup(appmod._PANSOU_MEDIA_MAP.pop, vg, None)
+        with patch.object(appmod, "_pansou_available", return_value=True), \
+                patch.object(appmod, "PANSOU_LINE", pl), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=self.b), \
+                patch.object(appmod, "_pansou_manual_target",
+                             return_value={"line": pl, "url": "pansou://manual",
+                                           "_pansou_manual": True, "xsrc": True}):
+            # 未登记时解析不出（不误报其它 guid）
+            appmod._PANSOU_MEDIA_MAP.pop(mg, None)
+            self.assertIsNone(appmod._fixed_media_target(mg))
+            # 登记后 media 与 video guid 都能还原网盘手动线
+            appmod._pansou_register_media("og", 0)
+            self.assertIn(mg, appmod._PANSOU_MEDIA_MAP)
+            t = appmod._fixed_media_target(mg)
+            self.assertIsNotNone(t)
+            self.assertTrue(t["_fixed_line"])
+            self.assertTrue(t["_pansou_manual"])
+            self.assertEqual(t["online_guid"], "og")
+            tv = appmod._fixed_media_target(vg)
+            self.assertIsNotNone(tv)
+            self.assertEqual(tv["online_guid"], "og")
+
+    def test_pansou_register_noop_when_unavailable(self):
+        # lite/未启用时登记为空操作，绝不出现网盘线
+        from store import episode_guid, ep_media_guid
+        pl = "builtin-pansou::PanSou网盘高清"
+        mg = ep_media_guid(episode_guid("ogx", "", 0), pl)
+        with patch.object(appmod, "_pansou_available", return_value=False), \
+                patch.object(appmod, "PANSOU_LINE", pl):
+            appmod._pansou_register_media("ogx", 0)
+        self.assertNotIn(mg, appmod._PANSOU_MEDIA_MAP)
+
+    async def test_stream_list_pansou_carries_line_media_guid(self):
+        # 回归：Web 播放器用 stream/list 的 files[].guid 走 /stream→play/play。
+        # 网盘卡必须返回网盘专属 media_guid；若沿用标题级 guid 会落入自动竞速，
+        # 网盘被排除在竞速外永远选不中，回退 CMS（"选了网盘却在放 CMS"）。
+        from starlette.requests import Request
+        from store import episode_guid, ep_media_guid, ep_video_guid
+        pl = "builtin-pansou::PanSou网盘高清"
+        b = brief(tv=False)  # Movie
+        og = b["guid"]
+        eg = episode_guid(og, "", 0)
+        p_mg = ep_media_guid(eg, pl)
+        p_vg = ep_video_guid(eg, pl)
+        line_guid = appmod._line_item_guid(og, pl, 0)
+        req = Request({"type": "http", "method": "GET", "path": "/",
+                       "query_string": b"", "headers": []})
+        title_sl = {"files": [{"guid": "TITLE_MG"}],
+                    "video_streams": [{"guid": "TITLE_VG",
+                                       "media_guid": "TITLE_MG"}],
+                    "qualities": []}
+        with patch.object(appmod, "_load_t4_detail", return_value=None), \
+                patch.object(appmod, "_pansou_available", return_value=True), \
+                patch.object(appmod, "PANSOU_LINE", pl), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=b), \
+                patch.object(appmod.inj, "is_tv", return_value=False), \
+                patch.object(appmod.inj, "stream_list", return_value=title_sl), \
+                patch.object(appmod, "_qualities", return_value=[]):
+            resp = await appmod._stream_list_impl(line_guid, req)
+        data = json.loads(resp.body)["data"]
+        self.assertEqual(data["files"][0]["guid"], p_mg)
+        self.assertEqual(data["video_streams"][0]["media_guid"], p_mg)
+        self.assertEqual(data["video_streams"][0]["guid"], p_vg)
+
+    def test_direct_route_bound_to_direct_proxy_not_placeholder(self):
+        # 回归：@app.get(.../direct) 曾误挂在恒回占位的 _direct_to_placeholder 上，
+        # 使真正的 direct_proxy 成死代码——网盘原画 MP4 及一切直链都恒回占位、播放失败。
+        from starlette.routing import Route
+        ep = None
+        for r in appmod.app.routes:
+            if isinstance(r, Route) and r.path.endswith("/{mg}/direct"):
+                ep = r.endpoint
+                break
+        self.assertIsNotNone(ep, "/direct 路由未注册")
+        self.assertEqual(ep.__name__, "direct_proxy")
+
+    async def test_await_pansou_target_returns_ready_snapshot(self):
+        # /direct 原生播放需等转存就绪后取快照；ready 时必须返回可播 target。
+        from starlette.requests import Request
+        req = Request({"type": "http", "method": "GET", "path": "/",
+                       "query_string": b"index=0", "headers": []})
+        snap = {"url": "/v/api/ext/pan/play?fid=X", "line": "builtin-pansou::PanSou网盘高清",
+                "pan": True, "m3u8": False}
+        with patch.object(appmod, "_pansou_manual_state", return_value="ready"), \
+                patch.object(appmod, "_pansou_manual_kick", return_value=None), \
+                patch.dict(appmod._PANSOU_MAN_SNAP, {"mgX": snap}, clear=False):
+            got = await appmod._await_pansou_target("mgX", req, timeout=2.0)
+        self.assertIsNotNone(got)
+        self.assertEqual(got["url"], snap["url"])
+        self.assertFalse(got["m3u8"])
+
     async def test_folder_appends_pansou_card_at_end(self):
         m3u8 = dict(target("lzi::lzm3u8"), resolve=False, m3u8=True)
         with patch.object(appmod.store, "get_title_by_guid", return_value=self.b), \
@@ -154,6 +449,12 @@ class VodPansouCardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # 本组既有断言针对 CMS/PanSou；显式关闭新增小雅卡，消除本机配置与测试顺序依赖。
+        xy_off = patch.object(appmod, "_xiaoya_available", return_value=False)
+        xy_off.start()
+        self.addCleanup(xy_off.stop)
+
     def test_first_level_chart_is_directory(self):
         row = appmod.chart_card({"guid": "og", "cat": "movie", "title": "蜘蛛侠：崭新之日",
                                   "year": "2026", "rating": 8.0, "cover": "https://img.test/p.jpg",
@@ -187,6 +488,46 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                   "single_child_guid", "file_name", "ts", "watched"):
             self.assertIn(k, data, f"folder 详情卡缺列表必填字段 {k}")
         self.assertTrue(data["video_guid"])
+
+    def test_folder_play_info_uses_playback_envelope_not_bare_detail(self):
+        # 回归：folder 的 play/info 不能把 item 详情对象直接当作播放信息返回；
+        # 客户端在进入线路列表前就会因缺 playback 外层字段而解析失败。
+        folder_guid = appmod._line_folder_guid("og")
+        with patch.object(appmod.store, "get_title_by_guid", return_value=brief(tv=True)):
+            response = appmod._vod_folder_play_info(
+                folder_guid, clientmod.Client(kind="ios"))
+        data = json.loads(response.body)["data"]
+        for key in ("grand_guid", "guid", "parent_guid", "play_config", "ts",
+                    "type", "video_guid", "audio_guid", "subtitle_guid",
+                    "media_guid", "item", "direct_link_audio_index"):
+            self.assertIn(key, data, f"folder play/info 缺播放外层字段 {key}")
+        self.assertEqual(data["guid"], folder_guid)
+        self.assertEqual(data["type"], "Directory")
+        self.assertTrue(data["media_guid"])
+        self.assertEqual(data["item"]["guid"], folder_guid)
+        self.assertEqual(data["item"]["type"], "Directory")
+        self.assertEqual(data["item"]["can_play"], 0)
+
+    def test_folder_play_info_also_works_before_binding(self):
+        # 冷片尚未绑定时，chart 目录同样返回完整 play/info，不退回官方透传。
+        folder_guid = appmod._line_folder_guid("og")
+        chart = {"guid": "og", "cat": "tv", "title": "冷片", "year": "2026",
+                 "rating": 0.0, "cover": "https://img.test/p.jpg",
+                 "tags": ["律政", "连续上榜3周"], "desc": ""}
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod.chart_cache, "get_guid", return_value=chart):
+            response = appmod._vod_folder_play_info(
+                folder_guid, clientmod.Client(kind="android"))
+            detail = appmod._vod_folder_detail(
+                folder_guid, clientmod.Client(kind="android"))
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["type"], "Directory")
+        self.assertIsInstance(data["item"], dict)
+        self.assertEqual(data["item"]["title"], "冷片")
+        self.assertTrue(data["video_guid"])
+        # 冷片 chart 的文字标签不能进入原生 genres（数字 ID 列表）契约
+        self.assertEqual(data["item"]["genres"], [])
+        self.assertEqual(json.loads(detail.body)["data"]["genres"], [])
 
     async def test_folder_tag_list_is_local_empty_filter_not_upstream(self):
         # 回归：line-folder 的 tag/list 必须本地返回空筛选条，透传官方会让 TV/盒子
@@ -367,16 +708,19 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
             response = await appmod._vod_line_folder(
                 "chart-og", {}, clientmod.Client(kind="android"))
         data = json.loads(response.body)["data"]
+        # 未命中返回空列表（total=0），客户端保持加载中并自动重试，后台绑定命中出线路
         self.assertEqual(data["total"], 0)
+        self.assertEqual(data["list"], [])
         self.assertEqual(called["guid"], "chart-og")
         self.assertNotIn("chart-og", appmod._CHART_FAILED_TS)
         self.assertNotIn("chart-og", appmod._CHART_FAIL_LEVEL)
 
     async def test_cold_folder_wait_constants_within_client_timeout(self):
-        # 用户要求：给足加载时间，宁可在加载画面内等待也不提前返回空。实测客户端
-        # 可容忍 6s+，全源最慢 ~3.7s，故总窗口放宽到 8s；快源软/硬超时均小于总窗口。
-        self.assertLessEqual(appmod._FOLDER_BIND_WAIT, 8.0)
-        self.assertLessEqual(appmod._FOLDER_DETAIL_BIND_WAIT, 8.0)
+        # 用户要求：给足加载时间，宁可在加载画面内等待也不提前返回空。客户端对
+        # item/list 的等待可容忍很久（真机长轮询 300s 仍不报错），故首次绑定等待窗口
+        # 放宽到 25s，让冷片在客户端「加载中」内完成全网绑定，而不是 8s 就放弃返回空。
+        self.assertLessEqual(appmod._FOLDER_BIND_WAIT, 25.0)
+        self.assertLessEqual(appmod._FOLDER_DETAIL_BIND_WAIT, 25.0)
         self.assertLess(appmod._FOLDER_FAST_SOFT, appmod._FOLDER_BIND_WAIT)
         self.assertLess(appmod._FOLDER_FAST_HARD, appmod._FOLDER_BIND_WAIT)
 
@@ -647,7 +991,8 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(response.body)["data"]
         self.assertEqual(response.status_code, 200)
         self.assertEqual(data["files"][0]["can_play"], 1)
-        self.assertEqual(data["video_streams"][0]["media_guid"], "media1")
+        self.assertEqual(data["video_streams"][0]["media_guid"],
+                         ep_media_guid("ep1", "lzi::lzm3u8"))
 
     async def test_stream_list_supports_fixed_line_card(self):
         b = brief(tv=True)
@@ -670,7 +1015,8 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                  "query_string": b"", "headers": [], "app": appmod.app}))
         data = json.loads(response.body)["data"]
         self.assertEqual(data["files"][0]["can_play"], 1)
-        self.assertEqual(data["video_streams"][0]["media_guid"], "media1")
+        self.assertEqual(data["video_streams"][0]["media_guid"],
+                         ep_media_guid("ep1", "lzi::lzm3u8"))
 
     async def test_play_play_fixed_line_has_no_auto_and_ignores_other_bitrate(self):
         b = brief()

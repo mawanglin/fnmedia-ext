@@ -34,6 +34,10 @@ class ReleaseVersionTest(unittest.TestCase):
         self.assertEqual(release_version.release_info("1.0.1-beta.1-1", "fork")["tag"], "v1.0.1-beta.1-n1")
         self.assertTrue(updater.is_newer("v1.0.1-beta.1-n2", "1.0.1-beta.1-1"))
         self.assertTrue(updater.is_newer("v1.0.1-beta.1-n1", "1.0.0-1"))
+        self.assertTrue(updater.is_newer("v1.4.0-n1", "1.4.0-beta.2-3"))
+        self.assertTrue(updater.is_newer("v1.4.0-n2", "1.4.0-1"))
+        self.assertFalse(updater.is_newer("v1.4.0-n1", "1.4.0-1"))
+        self.assertFalse(updater.is_newer("v1.3.0-n9", "1.4.0-1"))
 
     def test_changelog_has_current_section(self):
         display = release_version.release_info(
