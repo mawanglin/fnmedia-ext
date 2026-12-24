@@ -18,9 +18,12 @@ import urllib.parse
 
 import httpx
 
+# b7：状态目录可注入（与 store.py 同口径）。原先硬编码 state/，跑测试会写真实
+# 搜索缓存，gate 的 test_wrote_install_state 因此必然红。
 _STATE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "state", "douban_cache.json")
+    os.environ.get("FNM_STATE_DIR")
+    or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state"),
+    "douban_cache.json")
 _SUGGEST = "https://movie.douban.com/j/subject_suggest"
 _REXXAR = "https://m.douban.com/rexxar/api/v2"
 _UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -33,6 +36,10 @@ _INFLIGHT: set = set()
 _TTL = 7 * 24 * 3600
 _NEG_TTL = 15 * 60
 _LAST_REQ = [0.0]
+_EMPTY_STREAK = [0]
+_COOLDOWN_UNTIL = [0.0]
+_EMPTY_TRIP = 8
+_COOLDOWN_SEC = 300
 
 
 def enabled() -> bool:
@@ -95,6 +102,35 @@ def _new_client(proxy: str = "") -> httpx.Client:
     return httpx.Client(**kw)
 
 
+def _blocked() -> bool:
+    """豆瓣对本机返回空列表（软封禁/限流）时短暂停手，避免越撞越久。"""
+    return time.time() < _COOLDOWN_UNTIL[0]
+
+
+def blocked() -> bool:
+    """公开的限流状态：tmdb/inject 据此把元数据与封面改走 TMDB。"""
+    return _blocked()
+
+
+def _note_suggest(rows) -> None:
+    if not isinstance(rows, list):
+        return
+    if rows:
+        _EMPTY_STREAK[0] = 0
+        return
+    _EMPTY_STREAK[0] += 1
+    if _EMPTY_STREAK[0] >= _EMPTY_TRIP:
+        _EMPTY_STREAK[0] = 0
+        _COOLDOWN_UNTIL[0] = time.time() + _COOLDOWN_SEC
+        try:
+            import logging
+            logging.getLogger("fnmedia.douban").info(
+                "douban 连续 %d 次空结果，暂停 %ds 再试（疑似限流）",
+                _EMPTY_TRIP, _COOLDOWN_SEC)
+        except Exception:
+            pass
+
+
 def _get(client: httpx.Client, url: str, referer: str) -> dict | list | None:
     try:
         _throttle()
@@ -115,6 +151,101 @@ def _get(client: httpx.Client, url: str, referer: str) -> dict | list | None:
         except Exception:
             pass
     return None
+
+
+def _rexxar_search(client: httpx.Client, title: str, kind: str = "movie") -> list:
+    """subject_suggest 被限流（200+空数组）时的兜底检索。
+
+    移动端 rexxar 检索接口与 suggest 是两套限流，suggest 空转时它通常仍可用；
+    返回与 suggest 同形状的行（id/title/year/type），供同一套匹配逻辑复用。
+    """
+    try:
+        url = _REXXAR + "/search/subjects?" + urllib.parse.urlencode(
+            {"q": title, "type": kind or "movie", "count": 10})
+        _throttle()
+        r = client.get(url, headers={"Referer": "https://m.douban.com/"})
+        if r.status_code != 200:
+            return []
+        d = r.json() or {}
+        sub = d.get("subjects")
+        items = sub.get("items") if isinstance(sub, dict) else sub
+        out = []
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            t = it.get("target") or {}
+            did = str(t.get("id") or it.get("target_id") or "")
+            if not did:
+                continue
+            out.append({"id": did, "title": t.get("title") or "",
+                        "year": str(t.get("year") or ""),
+                        "type": it.get("target_type") or ""})
+        return out
+    except Exception:
+        return []
+
+
+def probe(query: str = "盗梦空间") -> dict:
+    """管理台「测试豆瓣」用：给出可诊断的结构化结论，而不是只报成功/失败。
+
+    豆瓣在限流/软封禁时会返回 200 + 空数组，旧实现把这种「接口可达但没结果」
+    和真正的网络故障一律报成「豆瓣连接失败」，用户无法判断是 DNS/代理问题
+    还是被限流（#157）。这里分别返回 reason=ok/empty/http/network，并在
+    suggest 空转时用移动检索接口兜底判定「元数据是否真的不可用」。
+    """
+    q = str(query or "盗梦空间").strip() or "盗梦空间"
+    url = _SUGGEST + "?" + urllib.parse.urlencode({"q": q})
+    referer = "https://movie.douban.com/"
+    out = {"ok": False, "reason": "", "status": 0, "rows": 0,
+           "elapsed_ms": 0, "via": "direct", "error": "", "detail": "",
+           "cooldown_left": max(0, int(_COOLDOWN_UNTIL[0] - time.time()))}
+    t0 = time.monotonic()
+
+    def _hit(cli) -> bool:
+        _throttle()
+        r = cli.get(url, headers={"Referer": referer})
+        out["status"] = int(getattr(r, "status_code", 0) or 0)
+        out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        if out["status"] == 200:
+            rows = r.json()
+            out["rows"] = len(rows) if isinstance(rows, list) else 0
+            if isinstance(rows, list) and rows:
+                out.update(ok=True, reason="ok", error="")
+                return True
+            out.update(reason="empty")
+            alt = _rexxar_search(cli, q, "movie")
+            if alt:
+                out.update(ok=True, reason="ok", via="rexxar",
+                           rows=len(alt), error="",
+                           detail="subject_suggest 被限流，已自动改用移动检索接口")
+                _note_suggest(alt)
+                return True
+            _note_suggest(rows)
+            return True
+        out.update(reason="http", error="HTTP %d" % out["status"])
+        return True
+
+    err = ""
+    try:
+        with _new_client() as cli:
+            if _hit(cli):
+                return out
+    except Exception as exc:
+        err = "%s: %s" % (type(exc).__name__, exc)
+        out["error"] = err
+    px = _proxy()
+    if px:
+        out["via"] = "proxy"
+        try:
+            with _new_client(px) as cli:
+                if _hit(cli):
+                    return out
+        except Exception as exc:
+            out["error"] = ("%s / 代理 %s: %s" % (err, type(exc).__name__, exc)).strip(" /")
+    if not out["reason"]:
+        out["reason"] = "network"
+    out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+    return out
 
 
 def _norm(s: str) -> str:
@@ -244,15 +375,24 @@ def _fetch_by_id(client: httpx.Client, did: str) -> dict | None:
 
 
 def _fetch(brief: dict) -> dict | None:
+    if _blocked():
+        return None
     did = _douban_id(brief)
     with _new_client() as client:
         if did:
             return _fetch_by_id(client, did)
-        from tmdb import _clean_title
+        from tmdb import _clean_title, _is_tv_brief
         title = _clean_title(brief.get("title", ""))
         year = str(brief.get("year") or "")
         rows = _get(client, _SUGGEST + "?" + urllib.parse.urlencode(
             {"q": title}), "https://movie.douban.com/")
+        if not (isinstance(rows, list) and rows):
+            # suggest 被限流（200+空数组）时用移动检索兜底，别让元数据整批失效。
+            alt = _rexxar_search(
+                client, title, "tv" if _is_tv_brief(brief) else "movie")
+            if alt:
+                rows = alt
+        _note_suggest(rows)
         if not isinstance(rows, list):
             return None
         picked = _pick_suggest(rows, title, year)

@@ -352,6 +352,8 @@ def classify_site(site: dict) -> tuple[str, dict | None]:
     searchable = site.get("searchable", 1)
     if not api or not api.startswith(("http://", "https://")):
         return "skip", None
+    if is_py_site(site):
+        return "skip", None
     if t == "4":
         import t4
         return "add_t4", {
@@ -470,11 +472,39 @@ def is_guard_site(site: dict) -> bool:
     return str(site.get("type", 1)) == "3" and bool(_GUARD_API.match(api))
 
 
+_SENSITIVE_EXT_KEYS = {
+    "token", "access_token", "refresh_token", "cookie", "cookies",
+    "authorization", "auth", "password", "passwd", "pass", "secret",
+    "session", "sessionid", "account", "username", "user", "login",
+    "uid", "api_key", "apikey", "vip",
+}
+
+
+def guard_ext_is_sensitive(ext) -> bool:
+    """外部配置里是否含账号/令牌类字段。
+
+    只拦真正的登录态；``siteUrl``、``json``、``Cloud-drive`` 这类普通配置
+    允许以 JSON 文本传给蜘蛛（许多订阅源正是这样声明站点或配置文件的）。
+    """
+    if isinstance(ext, dict):
+        for key, value in ext.items():
+            normalized = str(key or "").strip().lower().replace("-", "_")
+            if (normalized in _SENSITIVE_EXT_KEYS
+                    or normalized.endswith(("_token", "_cookie", "_secret",
+                                            "_password", "_passwd"))):
+                return True
+            if isinstance(value, (dict, list)) and guard_ext_is_sensitive(value):
+                return True
+    elif isinstance(ext, list):
+        return any(guard_ext_is_sensitive(item) for item in ext)
+    return False
+
+
 def guard_is_risky(site: dict) -> bool:
-    """风险加固源：P2P/磁力/云盘/私人，或需要 dict 型外部配置（云盘登录态等）。"""
+    """风险加固源：P2P/磁力/云盘/私人，或需要账号/令牌型外部配置。"""
     if not isinstance(site, dict):
         return False
-    if isinstance(site.get("ext"), dict):
+    if guard_ext_is_sensitive(site.get("ext")):
         return True
     name = str(site.get("name") or "")
     api = str(site.get("api") or "")
@@ -504,6 +534,34 @@ def is_drpy_site(site: dict) -> bool:
     low = api.lower()
     return api.startswith(("http://", "https://")) and (
         ".js" in low or "dr_py" in low or "drpy" in low)
+
+
+def is_py_site(site: dict) -> bool:
+    """type=3 且 api 指向远程 Python 蜘蛛脚本（http 的 .py 文件）。
+
+    这类源的 Spider 由 base.spider.Spider 派生，方法 homeContent/categoryContent/
+    detailContent/searchContent/playerContent 由脚本提供，无需安卓或 Node。
+    """
+    if not isinstance(site, dict) or str(site.get("type", 1)) != "3":
+        return False
+    api = str(site.get("api") or "").split("?", 1)[0].strip().lower()
+    return api.startswith(("http://", "https://")) and api.endswith(".py")
+
+
+def absolutize_py_site(site: dict, base: str) -> dict:
+    """把 type=3 相对路径 Python 脚本补全为绝对 URL（ext 相对引用同样补全）。"""
+    if not isinstance(site, dict) or not base or str(site.get("type", 1)) != "3":
+        return site
+    api = str(site.get("api") or "").strip()
+    if api and not api.startswith(("http://", "https://")):
+        name = api.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        if name.lower().endswith(".py"):
+            site["api"] = urljoin(base, api)
+    ext = site.get("ext")
+    if isinstance(ext, str) and ext.strip() and not ext.strip().startswith(("http://", "https://")):
+        if ext.strip().split("?", 1)[0].lower().endswith((".json", ".txt")):
+            site["ext"] = urljoin(base, ext.strip())
+    return site
 
 
 def _is_relative_js(v: str) -> bool:
@@ -565,12 +623,15 @@ def _is_fongmi_native_class(cls: str) -> bool:
 
 
 def classify_subscription(sites: list[dict], spider: str = "",
-                          base: str = "") -> dict:
+                          base: str = "", native_apis=None) -> dict:
     """把一份订阅的原始 sites 一次分成五类。
+
+    native_apis：已导入 jar 提供的 csp_ 类名集合。这类源不带
+    Guard 后缀，过去落进普通 csp 组只报告；命中后归 guard 组交原生导入处理。
 
     返回：
       cms    : 苹果CMS 归一化结果（name/api/transport...）
-      guard  : csp_*Guard 加固源原始 site（交 guard 模块，redroid 跑固定 guard.jar）
+      guard  : csp_*Guard 加固源与原生引擎已适配源（交 guard 原生导入）
       csp    : 普通 csp_ 爬虫（非 Guard，纯 dex），{key,name,cls,ext,jar,...}，
                由安卓运行时按各自 jar 加载
       drpy   : 远程 drpyS（type=3、api 为 http 的 drpy2 js），{name,api,ext}，
@@ -581,13 +642,15 @@ def classify_subscription(sites: list[dict], spider: str = "",
     guard: list[dict] = []
     csp: list[dict] = []
     drpy: list[dict] = []
+    python: list[dict] = []
     t4_sites: list[dict] = []
     seen_t4: set[str] = set()
     skipped: list[dict] = []
     seen_cms: set[str] = set()
-    seen_guard: set[str] = set()
+    seen_guard: set[tuple[str, str, str]] = set()
     seen_csp: set[str] = set()
     seen_drpy: set[str] = set()
+    seen_py: set[str] = set()
     count: dict[str, int] = {}
     skip_seen: set[str] = set()
     jar_url = _spider_jar_url(spider, base)
@@ -599,6 +662,7 @@ def classify_subscription(sites: list[dict], spider: str = "",
             skip_seen.add(tag)
             skipped.append({"name": name, "reason": reason})
 
+    _native_apis = {str(a).strip().lower() for a in (native_apis or ()) if a}
     for s in sites:
         if not isinstance(s, dict):
             continue
@@ -617,9 +681,9 @@ def classify_subscription(sites: list[dict], spider: str = "",
                 t4_sites.append(normalized)
             continue
 
-        # 1) 加固爬虫 csp_*Guard
-        if is_guard_site(s):
-            gk = api.lower()
+        # 1) 加固爬虫 csp_*Guard，以及原生引擎已适配的 csp_ 源（无 Guard 后缀）
+        if is_guard_site(s) or (t == "3" and api.lower() in _native_apis):
+            gk = (api.lower(), str(s.get("key") or ""), str(s.get("ext") or ""))
             if gk in seen_guard:
                 continue
             seen_guard.add(gk)
@@ -635,6 +699,22 @@ def classify_subscription(sites: list[dict], spider: str = "",
             drpy.append({
                 "name": name or api.split("/")[-1] or "drpy",
                 "engine": api,
+                "ext": str(s.get("ext") or "").strip(),
+                "searchable": s.get("searchable", 1),
+                "quickSearch": s.get("quickSearch", 0),
+            })
+            continue
+
+        # 2b) 远程 Python 蜘蛛（api 是 http 的 .py 脚本）
+        if is_py_site(s):
+            pk = (api + "|" + str(s.get("ext") or "")).lower()
+            if pk in seen_py:
+                continue
+            seen_py.add(pk)
+            python.append({
+                "key": str(s.get("key") or api.rsplit("/", 1)[-1] or "python")[:40],
+                "name": name or api.rsplit("/", 1)[-1] or "python",
+                "api": api,
                 "ext": str(s.get("ext") or "").strip(),
                 "searchable": s.get("searchable", 1),
                 "quickSearch": s.get("quickSearch", 0),
@@ -708,7 +788,7 @@ def classify_subscription(sites: list[dict], spider: str = "",
         cms.append(norm)
 
     return {"cms": cms, "t4": t4_sites, "guard": guard, "csp": csp, "drpy": drpy,
-            "skipped": skipped, "jar_url": jar_url}
+            "python": python, "skipped": skipped, "jar_url": jar_url}
 
 
 async def load_subscription_full(url: str | None = None,
@@ -755,6 +835,7 @@ async def load_subscription_full(url: str | None = None,
                 # 否则下游 is_drpy_site 只认 http 会把它误归为“无法识别运行时”。
                 if sub_base:
                     absolutize_drpy_site(st, sub_base)
+                    absolutize_py_site(st, sub_base)
                 if sub_jar and not st.get("_spider_jar"):
                     st["_spider_jar"] = sub_jar
                 # 站点自带 jar（饭太硬部分源用伪装成 PNG 的独立 jar），优先级高于全局。

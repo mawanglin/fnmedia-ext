@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import sys
 import tempfile
@@ -15,11 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
 import config as configmod
+try:  # 公开构建剥离 Guard 原生引擎，仅保留降级路径
+    guard_native_engine = importlib.import_module("guard_native_engine")
+    guard_native_installer = importlib.import_module("guard_native_installer")
+except ModuleNotFoundError:
+    guard_native_engine = None
+    guard_native_installer = None
 import history as histmod
 import providers
 import store as storemod
 import t4_media
 import t4_service
+
+_HAS_GUARD = guard_native_engine is not None and guard_native_installer is not None
 
 
 API = "http://t4.test/api/demo?token=fixture"
@@ -63,6 +72,18 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             item = patch.object(module, name, value)
             item.start()
             self.addCleanup(item.stop)
+        async def clear_aggregate_state():
+            tasks = list(appmod._AGG_INFLIGHT.values())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            appmod._AGG_INFLIGHT.clear()
+            appmod._AGG_PROGRESS.clear()
+            appmod._AGG_CACHE.clear()
+
+        await clear_aggregate_state()
+        self.addAsyncCleanup(clear_aggregate_state)
         appmod._search_cache.clear()
         appmod._search_inflight.clear()
         item = patch.object(appmod.vlibs, "config", self.config)
@@ -74,6 +95,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         appmod.app.state.ext = self.network
         appmod.app.state.up = self.network
         self.addAsyncCleanup(appmod.t4_media.metadata.close)
+        # 管理台写操作不再依赖同域登录管理员，无需替换鉴权桩。
         # Do not run lifespan: it starts production workers and config polling.
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=appmod.app),
                                         base_url="http://fnmedia.test")
@@ -224,6 +246,70 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bob_list[0]["ts"], 480)
         self.assertNotEqual(alice_list[0]["ts"], bob_list[0]["ts"])
         self.assertEqual(self.history.get(eg, user="unknown"), None)
+
+    async def test_delete_orphan_online_history_without_store_brief(self):
+        """store 缓存淘汰后，注入的在线历史仍必须能从继续观看删除。
+
+        在线卡片 item_guid 是 inject.history_item 用 brief["guid"] 自造的 32 位
+        hex，不是 fnmedia-line-item:* 复合 GUID。缓存淘汰/重启后 store 查不到，
+        旧逻辑会把 DELETE 转发给官方主服务，官方没有该 item，卡片永远删不掉。
+        """
+        orphan = "f8c599dadd950b6c1ae87250112a014d"
+        snapshot = {"guid": orphan, "title": "孤儿在线片", "year": "2020",
+                    "type_name": "电影", "poster": "", "lines": {}}
+        self.history.record({"item_guid": orphan, "media_guid": "a" * 32,
+                             "ts": 30, "duration": 3600}, snapshot=snapshot)
+        self.assertIsNone(self.store.get_title_by_guid(orphan))
+        listed = (await self.client.get("/v/api/v1/play/list")).json()["data"]
+        self.assertEqual([row["guid"] for row in listed], [orphan])
+
+        mark = len(self.calls)
+        response = await self.client.request("DELETE", "/v/api/v1/play/record",
+                                             json={"item_guid": orphan})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"], True)
+        self.assertIsNone(self.history.get(orphan))
+        self.assertEqual([c for c in self.calls[mark:] if c.method == "DELETE"], [])
+
+        listed = (await self.client.get("/v/api/v1/play/list")).json()["data"]
+        self.assertEqual(listed, [])
+
+    async def test_delete_unknown_guid_still_forwarded_to_official(self):
+        """没有本地历史的未知 GUID（本地媒体库/官方记录）仍按原逻辑转发。"""
+        mark = len(self.calls)
+        response = await self.client.request("DELETE", "/v/api/v1/play/record",
+                                             json={"item_guid": "official-item"})
+        self.assertEqual(response.status_code, 200)
+        forwarded = [c for c in self.calls[mark:]
+                     if c.method == "DELETE" and c.url.host == "localhost"]
+        self.assertEqual(len(forwarded), 1)
+
+    async def test_delete_orphan_history_only_current_account(self):
+        """孤儿在线历史按飞牛账号隔离，删除当前账号不能误删别人的记录。"""
+        orphan = "b" * 32
+        snapshot = {"guid": orphan, "title": "共享在线片", "year": "2024",
+                    "type_name": "电影", "poster": "", "lines": {}}
+        self.history.record({"item_guid": orphan, "ts": 10, "duration": 100},
+                            user="alice", snapshot=snapshot)
+        self.history.record({"item_guid": orphan, "ts": 20, "duration": 100},
+                            user="bob", snapshot=snapshot)
+
+        def resolve_user(request):
+            token = request.headers.get("authorization", "")
+            if token == "alice-token":
+                return {"known": True, "guid": "alice", "name": "Alice", "is_admin": False}
+            if token == "bob-token":
+                return {"known": True, "guid": "bob", "name": "Bob", "is_admin": False}
+            return {"known": False, "guid": "", "name": "", "is_admin": False}
+
+        with patch.object(appmod.fnusers, "resolve", side_effect=resolve_user):
+            response = await self.client.request(
+                "DELETE", "/v/api/v1/play/record", json={"item_guid": orphan},
+                headers={"Authorization": "alice-token"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"], True)
+        self.assertIsNone(self.history.get(orphan, user="alice"))
+        self.assertIsNotNone(self.history.get(orphan, user="bob"))
 
     async def test_app_range_header_and_first_middle_last(self):
         self.protected = True
@@ -487,9 +573,18 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
     async def test_status_and_admin_entry(self):
         response = await self.client.get("/v/api/ext/status")
         self.assertEqual(response.status_code, 200)
-        response = await self.client.get("/v/online-admin")
+        response = await self.client.get(
+            "/v/online-admin", headers={"Accept-Encoding": "identity"})
         self.assertEqual(response.status_code, 200)
+        self.assertNotIn("content-encoding",
+                         {k.lower() for k in response.headers})
         # 管理页回归 v0.2.42 版本，断言其稳定包含的 TVBox 功能文字
+        self.assertIn("TVBox", response.text)
+        # 490KB 单文件 HTML 仅在客户端接受 gzip 时压缩返回
+        response = await self.client.get(
+            "/v/online-admin", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("content-encoding"), "gzip")
         self.assertIn("TVBox", response.text)
 
     async def test_season_episode_and_play_info_retain_title_metadata_all_clients(self):
@@ -507,8 +602,9 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 data = (await self.client.get(f"/v/api/v1/item/{item}")).json()["data"]
                 self.assertIn("原有简介", data["overview"])
                 self.assertIn("原有主演", data["overview"])
-                self.assertTrue(data["posters"].startswith("/online/"))
-                self.assertEqual(data["vote_average"], "8.5")
+                self.assertTrue(data["posters"].startswith("/v/api/v1/sys/img/online/"))
+                self.assertEqual(data["vote_average"],
+                                 8.5 if ua == "trimemedia-web" else "8.5")
                 self.assertTrue(data["release_date"].startswith("2024"))
             info = (await self.client.post("/v/api/v1/play/info",
                                            json={"item_guid": eg})).json()["data"]
@@ -549,6 +645,16 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             "vod_id": "1", "vod_name": "测试电影", "type_name": "电影",
             "vod_play_from": "A", "vod_play_url": "正片$https://media.test/movie.mp4"},
             self.config.all_sources()[0])
+        # 1.4.78 默认 search_line_wall=true：搜索卡先切成「文件夹 → 线路墙」形态。
+        with patch.object(providers, "search_all", return_value=[title]):
+            response = await self.client.get("/v/api/v1/search/list", params={"q": "测试电影"})
+        card = response.json()["data"][0]
+        self.assertEqual(card["type"], "Directory")
+        response = await self.client.get(f"/v/api/v1/item/{card['guid']}")
+        self.assertEqual(response.json()["data"]["type"], "Directory")
+        # 回滚契约：关掉开关后卡片直接可播并带集数聚合，item/play 全链路照旧。
+        # 缓存键含形态开关，切换立即生效、无需手动清缓存。
+        self.config.save({"search_line_wall": False})
         with patch.object(providers, "search_all", return_value=[title]):
             response = await self.client.get("/v/api/v1/search/list", params={"q": "测试电影"})
         guid = response.json()["data"][0]["guid"]
@@ -564,8 +670,17 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chart_search_does_not_bind_lazy_t4_cards(self):
         with patch.object(providers, "search_all", return_value=[]) as search:
-            await appmod._aggregate_briefs("测试剧", include_t4=False)
-        self.assertFalse(any(s.get("kind") == "t4" for s in search.call_args.args[1]))
+            briefs = await appmod._aggregate_briefs("测试剧", include_t4=False)
+            # An empty CMS-only view may return immediately, but it still owns the
+            # same producer; join it before the patch scope ends.
+            task = appmod._AGG_INFLIGHT.get(appmod._aggregate_key("测试剧"))
+            if task is not None:
+                await asyncio.shield(task)
+        # One producer per (query, source epoch) may serve both global search
+        # and chart callers.  The chart filter applies to returned cards, not
+        # to a second, differently-shaped upstream fan-out.
+        self.assertTrue(any(s.get("kind") == "t4" for s in search.call_args.args[1]))
+        self.assertFalse(any(b.get("type") == "t4" for b in briefs))
 
     async def test_all_client_profiles(self):
         for ua in ("trimemedia-web", "1.4.2 (com.trim.tv; Android 35) okHttp/4.9.0",
@@ -648,14 +763,13 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         _, eg = await self.load_episode()
         mg = storemod.ep_media_guid(eg)
         # 新编码：bitrate 按线路名稳定哈希（跨片恒定），不再依赖菜单位置序号
-        from proxy.app import _line_bitrate, _line_of_bitrate, _line_choices
         target = storemod.store.resolve_media_guid(mg)
-        names = [c["line"] for c in _line_choices(target)]
+        names = [c["line"] for c in appmod._line_choices(target)]
         line_b = next(n for n in names if n.endswith("B") or n == "B") if \
             any(n.endswith("B") or n == "B" for n in names) else names[-1]
-        bitrate_b = _line_bitrate(line_b)
+        bitrate_b = appmod._line_bitrate(line_b)
         # 哈希编码在任意菜单里都能稳定解回同一条线
-        self.assertEqual(_line_of_bitrate(bitrate_b, names), line_b)
+        self.assertEqual(appmod._line_of_bitrate(bitrate_b, names), line_b)
         response = await self.client.post("/v/api/v1/stream", json={
             "media_guid": mg, "bitrate": bitrate_b})
         self.assertEqual(response.status_code, 200)
@@ -855,6 +969,113 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     "item_guid": guid})).json()["data"]
                 self.assertEqual(info["guid"], eg)
                 self.assertEqual(info["ts"], 123)
+
+
+    async def test_hide_and_restore_single_builtin_source(self):
+        # 公开构建不含私有内置源（DEFAULT_SOURCES 为空），改用内置引导源覆盖同一路径。
+        pool = list(providers.DEFAULT_SOURCES) or list(providers.BOOTSTRAP_SOURCES)
+        self.assertTrue(pool, "至少应有一个内置源或引导源")
+        target = dict(pool[0])
+        target.update(builtin=True, enabled=True)
+        others = [s["id"] for s in pool if s["id"] != target["id"]]
+        self.config.save({"sources": [target], "removed_ids": others})
+        r = await self.client.post("/v/api/ext/source/hide", json={"id": target["id"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["code"], 0)
+        self.assertEqual([s["id"] for s in self.config.all_sources()], [])
+        self.assertIn(target["id"], self.config.get()["removed_ids"])
+        r = await self.client.post("/v/api/ext/source/restore",
+                                   json={"id": target["id"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn(target["id"], self.config.get()["removed_ids"])
+        self.assertIn(target["id"], [s["id"] for s in self.config.all_sources()])
+        self.assertNotIn(others[0], [s["id"] for s in self.config.all_sources()])
+
+    async def test_hide_rejects_custom_source(self):
+        self.config.save({"sources": [{"id": "custom_x", "name": "自定义",
+                                       "api": "https://x.example/api.php",
+                                       "enabled": True, "builtin": False}],
+                          "removed_ids": []})
+        r = await self.client.post("/v/api/ext/source/hide", json={"id": "custom_x"})
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("自定义源", r.json()["msg"])
+
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
+    async def test_guard_status_reports_origin_without_subscription_secret(self):
+        row = {"id": "guard-native-sub-test", "api": "guard-native://sub-test",
+               "name": "测试 Guard 源", "guard_native": True, "guard_api": "csp_Test",
+               "guard_subscription": True, "guard_plain": True, "enabled": True,
+               "guard_subscription_url": "https://user:pw@sub.example/tv.json?token=secret",
+               "guard_subscription_key": "site-secret", "xsrc": True, "builtin": False}
+        self.config.save({"sources": [row],
+                          "removed_ids": ["guard-native-old"]})
+        r = await self.client.get("/v/api/ext/guard-native/status")
+        self.assertEqual(r.status_code, 200, r.text)
+        data = r.json()["data"]
+        got = next(x for x in data["guard_sources"] if x["id"] == row["id"])
+        self.assertEqual(got["subscription_url"], "https://sub.example/tv.json")
+        self.assertTrue(got["subscription_key_set"])
+        self.assertNotIn("secret", r.text)
+        self.assertNotIn("pw@", r.text)
+        self.assertIn("csp_Test", data["supported_apis"])
+        self.assertNotIn("adapters", data)
+        self.assertNotIn("hidden_adapters", data)
+
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
+    async def test_guard_status_derives_legacy_jar_origin(self):
+        sha = "a" * 64
+        row = {"id": "guard-native-sub-legacy", "name": "老订阅源",
+               "guard_native": True, "guard_api": "csp_Legacy",
+               "guard_subscription": True, "guard_plain": True,
+               "guard_jar": f"/state/guard-engine/subs/{sha}.jar",
+               "enabled": True, "builtin": False}
+        self.config.save({"sources": [row], "removed_ids": []})
+        jar = {"sha256": sha, "name": "老订阅.jar", "exists": True,
+               "path": f"/state/guard-engine/subs/{sha}.jar",
+               "url": "https://user:pw@jar.example/spider.jar?token=secret"}
+        with patch.object(guard_native_installer, "list_subscription_jars",
+                          return_value=[jar]):
+            r = await self.client.get("/v/api/ext/guard-native/status")
+            self.assertEqual(r.status_code, 200, r.text)
+            got = next(x for x in r.json()["data"]["guard_sources"]
+                       if x["id"] == row["id"])
+            self.assertEqual(got["subscription_url"], "https://jar.example/spider.jar")
+            self.assertEqual(got["subscription_url_from"], "jar")
+            self.assertEqual(got["jar_name"], "老订阅.jar")
+            self.assertNotIn("secret", r.text)
+            self.assertNotIn("pw@", r.text)
+            s = await self.client.get("/v/api/ext/status")
+            cfg_row = next(x for x in s.json()["config"]["sources"]
+                           if x["id"] == row["id"])
+            self.assertEqual(cfg_row["subscription_hint"], "https://jar.example/spider.jar")
+            self.assertEqual(cfg_row["subscription_hint_from"], "jar")
+
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
+    async def test_guard_admin_search_passes_subscription_jar_runtime(self):
+        row = {"id": "guard-native-sub-hs", "name": "花生", "guard_native": True,
+               "guard_api": "csp_Huashu", "guard_subscription": True,
+               "guard_plain": True, "enabled": True, "builtin": False,
+               "guard_jar": "/tmp/sub/huashu.jar"}
+        self.config.save({"sources": [row], "removed_ids": []})
+        seen = {}
+
+        async def fake_invoke(method, **kwargs):
+            seen.update(kwargs)
+            return {"list": []}
+
+        with patch.object(guard_native_engine, "invoke", side_effect=fake_invoke):
+            r = await self.client.get("/v/api/ext/guard-native/search",
+                                      params={"api": "csp_Huashu", "q": "测试"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["code"], 0)
+        self.assertEqual(seen.get("jar"), "/tmp/sub/huashu.jar")
+        self.assertTrue(seen.get("plain"))
+        self.assertEqual(seen.get("key"), "测试")
+
+    async def test_source_restore_accepts_empty_body(self):
+        r = await self.client.post("/v/api/ext/source/restore")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["code"], 0)
 
 
 if __name__ == "__main__":

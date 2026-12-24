@@ -63,6 +63,14 @@ class UpdaterForkTest(unittest.TestCase):
         self.assertIsNone(updater._pick_asset([{"name": "fnmedia-ext-1.0.0-1.fpk"}], arch="x86"))
 
 
+class UpdaterInstallDoneTest(unittest.TestCase):
+    def test_matches_target_only_with_same_fork_revision(self):
+        from unittest.mock import patch
+        with patch.object(updater, "current_version", return_value="1.4.101-1"):
+            self.assertEqual(updater._matched_release_version({"updated_version": "1.4.101-n1"}), "1.4.101-n1")
+            self.assertEqual(updater._matched_release_version({"updated_version": "1.4.101-n2"}), "")
+
+
 class RuntimeLockTest(unittest.TestCase):
     def setUp(self):
         self.lock = json.loads((ROOT / "packaging/fpk/runtime/runtime.json").read_text(encoding="utf-8"))

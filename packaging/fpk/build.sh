@@ -10,13 +10,30 @@
 #   packaging/fpk/build.sh --stage-only DIR    # 只组装不打包（结构测试用，默认 x86 且不拉运行时）
 #   packaging/fpk/build.sh --no-runtime        # 不下载内置运行时（仅结构测试）
 #   packaging/fpk/build.sh --fnpack /path/fnpack --out dist
-# 环境变量: FNPACK_VERSION（默认 1.2.3）、FNMEDIA_BUILD_CACHE（运行时下载缓存目录）
+# 环境变量: FNM_TMPDIR（打包临时目录，默认 .work/tmp）、FNMEDIA_BUILD_CACHE（运行时下载缓存目录）
 set -euo pipefail
 
 FPK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${FPK_DIR}/../.." && pwd)"
 VERSION="$(python3 "${REPO_ROOT}/scripts/release_version.py" --format version)" \
   || { echo "ERROR: VERSION / RELEASE_CHANNEL 不合法" >&2; exit 1; }
+
+# 私有源码副本/临时文件：排除项来自单一事实源，别在脚本里另抄一份。
+JUNK_ARGS=()
+if [ -f "${REPO_ROOT}/tools/junk-patterns.txt" ]; then
+  while IFS= read -r _pat || [ -n "$_pat" ]; do
+    case "$_pat" in ''|'#'*) continue ;; esac
+    JUNK_ARGS+=(--exclude="$_pat")
+  done < "${REPO_ROOT}/tools/junk-patterns.txt"
+fi
+if [ "${#JUNK_ARGS[@]}" -eq 0 ]; then
+  # 公开克隆不含 tools/junk-patterns.txt（发布门禁文件）：回退到通用
+  # 编辑器临时文件模式，让公开源码可构建；完整版仍以该文件为单一事实源。
+  echo "[fpk] tools/junk-patterns.txt 缺失或为空，使用内置通用排除模式" >&2
+  for _pat in '*.bak' '*.bak-*' '*~' '*.orig' '*.rej'; do
+    JUNK_ARGS+=(--exclude="$_pat")
+  done
+fi
 
 FNPACK_BIN="${FNPACK:-}"; STAGE=""; STAGE_ONLY=0; ARCH_ARG=""; NO_RUNTIME=0
 OUT_DIR="${REPO_ROOT}/dist"
@@ -64,17 +81,25 @@ stage_arch() {
   # 仓库主体：不含开发文件、测试、离线 wheelhouse（依赖改由内置运行时提供）、本地秘密与私有运行态
   rsync -a --delete \
     --exclude='.venv/' --exclude='__pycache__/' --exclude='*.pyc' \
-    --exclude='.git/' --exclude='.git*' --exclude='.github/' --exclude='.agents/' \
+    --exclude='.git' --exclude='.git*' --exclude='.github/' --exclude='.agents/' \
     --exclude='dist/' --exclude='logs/' --exclude='state/' --exclude='.tools/' \
     --exclude='packaging/' --exclude='tests/' --exclude='wheelhouse/' --exclude='/runtime/' \
     --exclude='.release/' --exclude='*.fpk' --exclude='*.apk' --exclude='.DS_Store' \
     --exclude='/AGENTS.md' --exclude='/CLAUDE.md' \
     --exclude='/proxy/assets/guard/' --exclude='/proxy/assets/spiders/' \
     --exclude='/proxy/assets/guard-engine/' --exclude='/proxy/no_android_router.py' \
-    --exclude='/spider-runner/android/' --exclude='/spider-runner/no_android/' --exclude='/jar/' \
+    --exclude='/spider-runner/' --exclude='/jar/' \
+    --exclude='.work/' --exclude='.botharness/' --exclude='.gate-logs/' \
+    --exclude='.pytest_cache/' --exclude='.plan-mode/' --exclude='/memory/' \
+    "${JUNK_ARGS[@]}" \
     --exclude='/FORUM_POST*.md' --exclude='/FORUM_RELEASE_*.md' --exclude='/RELEASING.md' \
     "${REPO_ROOT}/" "${STAGE}/app/repo/"
   rm -f "${STAGE}/app/repo/proxy/"*local.json
+  # 引擎属自研闭源运行时，仅允许从远程清单安装；分发包内出现即中止。
+  if [ -e "${STAGE}/app/repo/proxy/assets/guard-engine" ]; then
+    echo "[fpk] 禁止把 Guard 引擎打入分发包（仅允许远程拉取）" >&2
+    exit 1
+  fi
 
   # 内置运行时（Python/依赖/ffprobe）：安装时无需联网、不调用 apt/pip
   if [ "${NO_RUNTIME}" -eq 1 ]; then
@@ -108,25 +133,57 @@ if [ "${STAGE_ONLY}" -eq 1 ]; then
 fi
 
 if [ -z "${FNPACK_BIN}" ]; then
-  if command -v fnpack >/dev/null 2>&1; then FNPACK_BIN="$(command -v fnpack)"; else
+  # 开发者证书签名需要 fnpack 1.3.3+（1.2.3 没有 cert 命令，会静默产出未签名包）。
+  fnpack_has_cert() { "$1" --help 2>&1 | grep -qE '^[[:space:]]+cert[[:space:]]'; }
+  if command -v fnpack >/dev/null 2>&1 && fnpack_has_cert "$(command -v fnpack)"; then
+    FNPACK_BIN="$(command -v fnpack)"
+  else
     case "$(uname -m)" in x86_64) A=amd64;; aarch64|arm64) A=arm64;; *) echo "不支持的架构" >&2; exit 1;; esac
     FNPACK_BIN="${REPO_ROOT}/.tools/fnpack"; mkdir -p "$(dirname "${FNPACK_BIN}")"
-    if [ ! -x "${FNPACK_BIN}" ]; then
-      curl -fsSL -o "${FNPACK_BIN}" "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION:-1.2.3}-linux-${A}"
+    if [ ! -x "${FNPACK_BIN}" ] || ! fnpack_has_cert "${FNPACK_BIN}"; then
+      echo "[fpk] 下载支持开发者证书签名的 fnpack 1.3.3 …" >&2
+      curl -fsSL -o "${FNPACK_BIN}" "https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-${A}"
+      chmod +x "${FNPACK_BIN}"
     fi
-    chmod +x "${FNPACK_BIN}"
   fi
 fi
-
+if ! "${FNPACK_BIN}" --help 2>&1 | grep -qE '^[[:space:]]+cert[[:space:]]'; then
+  echo "ERROR: 需要 fnpack 1.3.3+（当前 ${FNPACK_BIN} 不支持开发者证书签名）" >&2
+  exit 1
+fi
+SIGN_ARGS=()
+# fnpack cert status 未配置证书时退出码仍为 0，必须解析输出判定，
+# 否则无证书机器会误判已签名并在签名校验处失败。
+CERT_STATUS="$("${FNPACK_BIN}" cert status 2>&1 || true)"
+if ! printf '%s' "${CERT_STATUS}" | grep -qiE 'not configured|missing'; then
+  echo "[fpk] 检测到已导入开发者证书，将签名安装包"
+else
+  echo "[fpk] 未导入可用开发者证书，产出未签名包（仅本地调试）" >&2
+  SIGN_ARGS+=(--nosign)
+fi
+WORK_TMP="${FNM_TMPDIR:-${REPO_ROOT}/.work/tmp}"
+mkdir -p "${WORK_TMP}"
+export TMPDIR="${WORK_TMP}"
 mkdir -p "${OUT_DIR}"
 for ARCH in ${ARCHES}; do
   stage_arch "${ARCH}"
-  WORK="$(mktemp -d)"
-  if ! ( cd "${WORK}" && "${FNPACK_BIN}" build --directory "${STAGE}" ); then
+  WORK="$(mktemp -d -p "${WORK_TMP}" fnpack.XXXXXX)"
+  if ! ( cd "${WORK}" && "${FNPACK_BIN}" build --directory "${STAGE}" "${SIGN_ARGS[@]}" ); then
     rm -rf "${WORK}"; echo "ERROR: fnpack build 失败 (${ARCH})" >&2; exit 1
   fi
   BUILT="$(find "${WORK}" "${STAGE}" -maxdepth 2 -name '*.fpk' -print -quit 2>/dev/null || true)"
   [ -n "${BUILT}" ] || { rm -rf "${WORK}"; echo "ERROR: fnpack 未产出 .fpk (${ARCH})" >&2; exit 1; }
+  if [ "${#SIGN_ARGS[@]}" -eq 0 ]; then
+    tar -tf "${BUILT}" > "${WORK}/fpk-toc.txt"
+    for _sig in signature.json checksums.json developer.crt; do
+      if ! grep -qx "META-INF/${_sig}" "${WORK}/fpk-toc.txt"; then
+        echo "ERROR: 已导入开发者证书但安装包缺少 META-INF/${_sig}，拒绝产出未签名包" >&2
+        rm -f "${BUILT}"
+        exit 1
+      fi
+    done
+    echo "[fpk] 开发者证书签名校验通过"
+  fi
   FINAL="${OUT_DIR}/fnmedia-ext-${VERSION}-${ARCH}.fpk"
   mv "${BUILT}" "${FINAL}"; rm -rf "${WORK}"
   ( cd "$(dirname "${FINAL}")" && sha256sum "$(basename "${FINAL}")" > "$(basename "${FINAL}").sha256" )

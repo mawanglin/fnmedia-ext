@@ -11,8 +11,25 @@ venv/
 
 # Local tooling/build intermediates
 .tools/
+/.work/
 packaging/fpk/.build/
 dist/
+
+# agent 维护者审计/部署快照目录：内含私有源码完整副本（1200+ .py），
+# 严禁入库——一次 `git add -A` 就会把私有快照写进仓库。
+/.botharness/
+/.agents/
+
+# 脚本引擎 jar（本地运行时导入物，二进制、体积大；打包脚本另行排除）
+/jar/
+
+# 私有源码副本 / 编辑器临时文件（与 tools/junk-patterns.txt 同口径）：
+# 这类文件不被跟踪，git 类检查发现不了，却会被 rsync 带进生产目录与公开包。
+*.bak
+*.bak-*
+*~
+*.orig
+*.rej
 
 # Editor/OS
 .DS_Store
@@ -45,7 +62,11 @@ dist/
 /proxy/assets/catvod/
 /proxy/assets/drpy/
 /proxy/assets/guard/
-/proxy/assets/guard-engine/
+# Guard 原生引擎：第三方 jar 不入库；自研 Java 源/构建脚本入库以便审计与复现
+/proxy/assets/guard-engine/lib/
+/proxy/assets/guard-engine/fty-spider.jar
+/proxy/assets/guard-engine/build/
+/proxy/assets/guard-engine/__pycache__/
 # 用户导入的 TVBox 加固源配置（私有，含第三方 ext/凭证，绝不入库）
 /proxy/assets/guard/imported.json
 /spider-runner/

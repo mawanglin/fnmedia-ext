@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import base64 as _b64
+import re as _re
+import urllib.parse
 
 import providers
 import skip_marks as _skip_marks
 import t4
 from store import (make_guid, media_guid, video_guid,
-                   season_guid, episode_guid, ep_media_guid, ep_video_guid)
+                   season_guid, episode_guid, ep_media_guid, ep_video_guid,
+                   title_season_number)
+
+
+# 海报统一走 /v 前缀：飞牛前置网关只把 /v/* 转给本插件，裸 /online/* 会被
+# 影视 Web 自己的 nginx 接管并返回 404（实测公网入口 404/4775B HTML），
+# 卡片于是退化成「在线影视 fnmedia-ext」占位图。管理页早已改用同一前缀。
+_IMG_BASE = "/v/api/v1/sys/img/online/"
 
 
 def _poster(url: str) -> str:
@@ -16,26 +25,57 @@ def _poster(url: str) -> str:
         return ""
     if url.startswith("http"):
         tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
-        return f"/online/{tok}.jpg"
+        return f"{_IMG_BASE}{tok}.jpg"
     return url
 
 
-def _backdrop(url: str) -> str:
-    """播放历史/继续观看用的横幅图：复用普通海报 token，仅追加裁切查询参数。
+def _poster_titled(url: str, title: str = "", year: str = "", alt: str = "") -> str:
+    """普通海报 token，但把片名/年份一起编进去：图床拉不到时可回退成
+    本地渲染的片名海报，而不是「在线影视」万用占位图（海报墙不再整片空卡）。
+
+    没有源图 URL 但有片名时也生成仅含片名的 token：海报代理拿到空 URL
+    会直接回本地渲染的片名 JPEG，详情页/线路卡/历史也不会退回紫色占位。"""
+    url = str(url or "")
+    title = str(title or "").strip()[:60]
+    if url and not url.startswith("http"):
+        return url
+    if not url and not title:
+        return ""
+    if not title:
+        return _poster(url)
+    import json as _json
+    payload = {"u": url, "t": title, "y": str(year or "")[:4]}
+    if alt and alt != url and str(alt).startswith("http"):
+        payload["a"] = str(alt)  # 批4：高清图拉不到时回退源站封面
+    tok = _b64.urlsafe_b64encode(
+        _json.dumps(payload, ensure_ascii=False).encode()
+    ).decode().rstrip("=")
+    return f"{_IMG_BASE}{tok}.jpg"
+
+
+def _hd_poster(path: str) -> str:
+    if not path or not path.startswith(_IMG_BASE):
+        return path
+    return path + ("&hd=1" if "?" in path else "?hd=1")
+
+
+def _backdrop(url: str, title: str = "", year: str = "") -> str:
+    """播放历史/继续观看用的横幅图：复用海报 token（可带片名兜底），仅追加裁切查询参数。
 
     在线资源只有竖幅封面，飞牛历史按横幅 backdrop 排版，直接用竖图会显示成
     竖幅。这里保持与 _poster 完全相同的 base64 图片路径（客户端可正常加载），
     只在末尾加 ?crop=16x9，由海报代理中心裁成 16:9；竖幅 poster 仍走 _poster。
     """
-    path = _poster(url)
-    if not path or not path.startswith("/online/"):
+    path = _poster_titled(url, title, year)
+    if not path or not path.startswith(_IMG_BASE):
         return path
     return f"{path}?crop=16x9"
 
 
 def _poster_badged(url: str, pan_label: str = "",
                    health_grade: int | None = None,
-                   speed_grade: int | None = None) -> str:
+                   speed_grade: int | None = None,
+                   title: str = "", year: str = "") -> str:
     """带角标的海报：token 编码 JSON{u:图床, p:网盘名, h:健康等级, s:本片速度档}。
 
     无任何角标时退化为普通 _poster（保持与旧缓存/旧链接兼容）。"""
@@ -44,9 +84,13 @@ def _poster_badged(url: str, pan_label: str = "",
     if not url.startswith("http"):
         return url
     if not pan_label and health_grade is None and speed_grade is None:
-        return _poster(url)
+        return _poster_titled(url, title, year)
     import json as _json
     payload = {"u": url}
+    if (title or "").strip():
+        payload["t"] = str(title).strip()[:60]
+    if str(year or "").strip():
+        payload["y"] = str(year or "")[:4]
     if pan_label:
         payload["p"] = pan_label
     if health_grade is not None:
@@ -56,7 +100,7 @@ def _poster_badged(url: str, pan_label: str = "",
     tok = _b64.urlsafe_b64encode(
         _json.dumps(payload, ensure_ascii=False).encode()
     ).decode().rstrip("=")
-    return f"/online/{tok}.jpg"
+    return f"{_IMG_BASE}{tok}.jpg"
 
 
 # 单集作为 Movie 点开即播；多集作为 TV，配合 season/list、episode/list
@@ -66,8 +110,45 @@ _TV_TYPE_WORDS = ("电视剧", "连续剧", "日剧", "韩剧", "美剧", "英�
                   "动漫", "番剧", "动画剧", "综艺")
 # 动漫类 type_name 关键词：命中且仅单集时按电影处理（动画电影/剧场版/番外）。
 _ANIME_TYPE_WORDS = ("动漫", "番剧", "动画")
+# 源站常把“纪录片”写成“记录片”（第 7 步目录/类型均有），港台写法还有
+# 紀錄片/記錄片；只要命中就按单部电影处理，绝不能因为某条线路有 2 集而误判 TV。
+_DOC_TYPE_WORDS = ("纪录片", "记录片", "紀錄片", "記錄片")
 _MOVIE_TYPE_WORDS = ("电影", "影片", "剧情片", "动作片", "喜剧片", "爱情片", "科幻片",
-                     "恐怖片", "纪录片")
+                     "恐怖片") + _DOC_TYPE_WORDS
+
+
+
+_REMARKS_EP_RE = _re.compile(
+    r"(?:全|共|更新至|更新到|更至|连载至)?\s*第?\s*(\d{1,4})\s*集")
+_YEAR_RE = _re.compile(r"^\s*((?:19|20)\d{2})(?:[-/年].*)?$")
+
+
+def remarks_ep_count(b: dict) -> int:
+    """从 remarks 提取集数（全46集/更新至第12集）。无匹配返回 0。
+
+    源站字段错位时 type_name/year/score 可能全空、lines 未拉取，
+    remarks 往往是唯一能证明“这是多集剧”的证据。
+    """
+    remarks = str((b or {}).get("remarks") or "")
+    counts = [int(m) for m in _REMARKS_EP_RE.findall(remarks)]
+    return max(counts, default=0)
+
+
+def clean_year(value) -> str:
+    """年份清洗：只接受 19xx/20xx 开头，其余（会员/空/错位）置空。"""
+    m = _YEAR_RE.match(str(value or ""))
+    return m.group(1) if m else ""
+
+
+def vote_average(value) -> float:
+    """评分统一输出数值型；空/非法/非正数给 0.0，避免前端显示 NaN。"""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v or v in (float("inf"), float("-inf")) or v <= 0:
+        return 0.0
+    return round(v, 1)
 
 
 def media_type_name(primary: str, fallback: str = "") -> str:
@@ -83,6 +164,10 @@ def is_tv(b: dict) -> bool:
     # 苹果 CMS 一部电影在每条线路里也是 1 个“正片”条目，不能因此误判成 TV。
     if any(w in typ for w in _MOVIE_TYPE_WORDS):
         return False
+    # remarks 明确多集（全46集/更新至12集）即判 TV：type_name 为空、
+    # lines 未拉取时 ep_count=0 的兜底。全1集不触发，不误伤电影。
+    if remarks_ep_count(b) > 1:
+        return True
     # 动漫/综艺：多集才算连载剧集；单集番外/剧场版/动画电影按电影处理，
     # 否则单集动画电影会被当成 TV 的 Episode，播放历史里只能按竖幅展示。
     if "综艺" in typ and _ep_count(b) <= 1:
@@ -105,7 +190,7 @@ _ANIME_WORDS = ("动漫", "番剧", "动画剧", "动画", "日本动漫", "日�
                 "国产动漫", "欧美动漫", "动漫片")
 _VARIETY_WORDS = ("综艺", "真人秀")
 _MOVIE_CAT_WORDS = ("电影", "影片", "剧情片", "动作片", "喜剧片", "爱情片",
-                    "科幻片", "恐怖片", "纪录片", "动画电影")
+                    "科幻片", "恐怖片", "动画电影") + _DOC_TYPE_WORDS
 
 
 def hot_category(b: dict) -> str:
@@ -146,6 +231,48 @@ def _f(b: dict, k, d=""):
     return b.get(k, d) or d
 
 
+_TOTAL_EP_RE = _re.compile(r"(?:全|共)\s*(\d{1,4})\s*集")
+
+
+def total_ep_count(b: dict) -> int:
+    """remarks 明确总集数（全46集/共36集）；更新至 N 集不是总集数，返回 0。"""
+    m = _TOTAL_EP_RE.search(str((b or {}).get("remarks") or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _line_unique_ep_count(eps) -> int:
+    """单线路去重集数：同集号/同集名重复条目只算一集（源站常把两季或
+    预告+正片混排，裸 len 会把全46集报成 82 集）。无集号也无集名时
+    退回条目数，不臆测。"""
+    keys = set()
+    for e in eps or []:
+        if not isinstance(e, dict):
+            continue
+        num = e.get("episode_number") or e.get("number")
+        title = str(e.get("ep_title") or e.get("title") or "").strip()
+        if num:
+            keys.add(("n", str(num)))
+        elif title:
+            keys.add(("t", title))
+        else:
+            return len(eps or [])
+    return len(keys)
+
+
+def display_ep_count(b: dict) -> int:
+    """卡片/详情展示集数：单线去重最大值与 remarks 取一，互不矛盾。
+
+    remarks 写明全 N 集时以 N 为准（线路里混入的重复/番外不再把集数
+    撑大）；只有更新至 N 集时取 max(去重线路集数, N) 的连载口径。"""
+    total = total_ep_count(b)
+    if total > 0:
+        return total
+    lines = (b or {}).get("lines", {}) or {}
+    line_max = max((_line_unique_ep_count(e) for e in lines.values()),
+                   default=0)
+    return max(line_max, remarks_ep_count(b), _ep_count(b) if not lines else 0)
+
+
 def _ep_count(b: dict) -> int:
     if b.get("locator", {}).get("kind") == "t4":
         import store as _st
@@ -181,14 +308,166 @@ def set_badge_provider(fn) -> None:
     _badge_provider = fn
 
 
+# app 层注入的死图床判定：host -> bool。卡片生成时就要避开已知失效的图床，
+# 否则浏览器会对着一个必然 8s 超时的 URL 干等，海报墙整片空白。
+_host_dead_provider = None
+
+
+def set_host_dead_provider(fn) -> None:
+    global _host_dead_provider
+    _host_dead_provider = fn
+
+
+def _host_of(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).netloc.lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# 豆瓣无封面时给的是这张灰色默认图（/f/frodo/…/movie_large.jpg），
+# 它比资源站原图更差，必须当「没有封面」处理。
+_DOUBAN_PLACEHOLDER_MARKS = ("/f/frodo/", "movie_large.jpg", "tv_large.jpg")
+
+
+def _douban_cover_ok(url: str) -> bool:
+    u = str(url or "")
+    if not u.startswith("http"):
+        return False
+    return not any(m in u for m in _DOUBAN_PLACEHOLDER_MARKS)
+
+
+def _lib_poster(b: dict) -> str:
+    """热门四库/海量四库条目优先取豆瓣缓存封面。
+
+    这两个库都是正式发行内容，豆瓣/TMDB 有收录；而源站图床平均 80KB、
+    p50 1.5s、尾部 8s，还有整片死掉的图床。豆瓣图床走同一代理实测
+    p50 0.22s、单张约 4KB，海报墙首屏直接受益。范围外（网剧/短剧/T4/
+    网盘等）一律不查豆瓣，保持源站原图。
+    """
+    try:
+        import tmdb
+        if not tmdb.lib_allowed(b):
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        import douban
+        blocked = bool(douban.blocked()) if hasattr(douban, "blocked") else False
+    except Exception:  # noqa: BLE001
+        douban, blocked = None, False
+    if douban is not None and not blocked:
+        try:
+            hit = douban.lookup(b)
+            if hit and _douban_cover_ok(hit.get("poster")):
+                return str(hit["poster"])
+            douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真封面
+        except Exception:  # noqa: BLE001
+            pass
+    # 豆瓣限流/未收录：改用 TMDB 缓存封面（只读缓存，未命中则后台补一次）。
+    try:
+        import tmdb
+        p = tmdb.cached_poster(b)
+        if p:
+            return p
+        tmdb.prefetch_brief(b)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def title_poster_path(title: str, year: str = "") -> str:
+    """本地渲染的片名海报路径（/v/api/ext/poster/title），作为无封面卡片的兜底。
+
+    很多 TVBox / 心魔 / 订阅源条目的 vod_pic 为空或指向已失效图床，海报墙
+    会出现整块空卡。片名海报由插件本地渲染（Pillow），不依赖外网图床，
+    保证「每张卡都有封面」；只影响展示，不涉及播放链路。"""
+    t = (title or "").strip()
+    if not t:
+        return ""
+    y = "".join(ch for ch in str(year or "") if ch.isdigit())[:4]
+    # v=2：兜底海报版式改过（去掉写死的站名/校正年份），带版本号换 URL，
+    # 否则浏览器会把旧图按 7 天强缓存继续显示。
+    return "/v/api/ext/poster/title?" + urllib.parse.urlencode({"t": t, "y": y, "v": "2"})
+
+
+def _cover(b: dict, url: str) -> str:
+    """封面兜底：TMDB 图床在本网络基本不可达，改用豆瓣海报或片名海报。
+
+    独播库一半条目的 vod_pic 指向 image.tmdb.org，回源失败会退成通用占位；
+    这里把这类封面换成本地渲染的片名海报（/v/api/ext/poster/title），
+    保证海报墙每张都有内容。非 TMDB 封面原样返回。
+    """
+    if not url or "image.tmdb.org" not in url:
+        return url
+    title = (_f(b, "title") or b.get("title") or "").strip()
+    if not title:
+        return url
+    try:
+        import douban
+        hit = douban.lookup(b)
+        if hit and _douban_cover_ok(hit.get("poster")):
+            return hit["poster"]
+        douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真海报
+    except Exception:  # noqa: BLE001
+        pass
+    return title_poster_path(title, _f(b, "year") or b.get("year") or "")
+
+
+def preferred_cover(b: dict) -> str:
+    """卡片应使用的封面 URL：**源站封面优先**，源站没有封面时才用豆瓣图。
+
+    历史教训：1.4.21 起让列表卡优先豆瓣图，热门四库一屏 160 张全部改抓
+    img1/2/3/9.doubanio.com。豆瓣图床对同 IP 高频请求会丢 SYN/限流，代理端
+    138 张集体 ConnectTimeout → 整墙空卡。而源站封面此前一直是好的。因此
+    列表卡恢复源站封面；豆瓣/TMDB 图只用于详情页（那里是单张，且用户明确
+    要求）与「源站没图/图床已死」的兜底。"""
+    cover = _f(b, "poster") or b.get("cover") or ""
+    cover = _cover(b, cover)
+    if cover.startswith("http"):
+        return cover
+    return _lib_poster(b) or cover
+
+
 def _poster_for_brief(b: dict) -> str:
     """海报路径：只保留网盘资源 ☁ 角标。
 
     不再烧录源健康/测速圆点（逐张 Pillow 合成重编码会拖慢海报墙），速度由
     播放时自动竞速/线路预测体现。"""
-    cover = _f(b, "poster") or b.get("cover") or ""
+    cover = preferred_cover(b)
+    # 片名/年份进 token：图床被限流时 _serve_online_poster 能回本地片名海报，
+    # 而不是整墙「在线影视」万用占位。
+    _t = _f(b, "title") or b.get("title") or ""
+    _y = _f(b, "year") or b.get("year") or ""
+    if cover.startswith("http") and _host_dead_provider is not None:
+        try:
+            dead = bool(_host_dead_provider(_host_of(cover)))
+        except Exception:  # noqa: BLE001
+            dead = False
+        if dead:
+            # 已知死图床：先试豆瓣缓存里的封面（图小、走代理可达），
+            # 再退本地片名海报，别把死 URL 发给浏览器。
+            alt = _lib_poster(b)
+            if alt:
+                return _poster_titled(alt, _t, _y)
+            return (title_poster_path(_f(b, "title") or b.get("title"),
+                                      _f(b, "year") or b.get("year") or "")
+                    or _poster(cover))
     if not cover.startswith("http"):
-        return _poster(cover)
+        # 无封面（TVBox/心魔源常见）：先用豆瓣缓存命中真海报，未命中则后台补抓，
+        # 本次回退本地渲染的片名海报——既不留空卡，下次加载又能换成真海报。
+        if not cover:
+            try:
+                import douban
+                hit = douban.lookup(b)
+                if hit and _douban_cover_ok(hit.get("poster")):
+                    return _poster_titled(hit["poster"], _t, _y)
+                douban.prefetch(b)
+            except Exception:  # noqa: BLE001
+                pass
+        return (title_poster_path(_f(b, "title") or b.get("title"),
+                                  _f(b, "year") or b.get("year") or "")
+                or _poster(cover))
     pan = _f(b, "_pan")
     if not pan and _badge_provider is not None:
         try:
@@ -197,18 +476,53 @@ def _poster_for_brief(b: dict) -> str:
         except Exception:  # noqa: BLE001
             pan = ""
     if pan:
-        return _poster_badged(cover, pan, None, None)
-    return _poster(cover)
+        return _poster_badged(cover, pan, None, None, _t, _y)
+    return _poster_titled(cover, _t, _y)
+
+
+def _detail_cover(b: dict, url: str) -> str:
+    """详情页图源兜底：命中已知死图床时换豆瓣封面/片名海报，别让大图空转 8s。"""
+    u = url or ""
+    if not u.startswith("http") or _host_dead_provider is None:
+        return u
+    try:
+        if not _host_dead_provider(_host_of(u)):
+            return u
+    except Exception:  # noqa: BLE001
+        return u
+    alt = _lib_poster(b)
+    if alt:
+        return alt
+    return (title_poster_path(_f(b, "title") or b.get("title") or "",
+                              _f(b, "year") or b.get("year") or "") or u)
+
+
+def poster_for_chart_item(item: dict) -> str:
+    """热门四库榜单卡海报：同样走四库优先豆瓣封面 + 死图床降级。
+
+    榜单条目本身只带 cat/cover，没有 brief 的库身份字段；这里合成一个最小
+    brief（chart 身份）复用到统一策略，避免榜单卡绕过图源规则。"""
+    b = {
+        "guid": item.get("guid") or "",
+        "title": item.get("title") or "",
+        "year": item.get("year") or "",
+        "poster": item.get("cover") or "",
+        "chart": {"cat": item.get("cat") or "tv"},
+    }
+    try:
+        return _poster_for_brief(b)
+    except Exception:  # noqa: BLE001
+        return _poster(b["poster"])
 
 
 def search_item(b: dict) -> dict:
     guid = b["guid"]
     title = _f(b, "title")
     remarks = _f(b, "remarks")
-    year = _f(b, "year")
+    year = clean_year(_f(b, "year"))
     area = _f(b, "area")
     typ = fnos_type(b)
-    nep = _ep_count(b)
+    nep = display_ep_count(b)
     return {
         "guid": guid,
         # TV/盒子端列表模型要求 video_guid/path/runtime，缺失会整库“加载失败”
@@ -231,10 +545,14 @@ def search_item(b: dict) -> dict:
         "is_favorite": 0,
         "watched": 0,
         "watched_ts": 0,
-        "vote_average": _f(b, "score", "0") or "0",
+        "vote_average": vote_average(_f(b, "score")),
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
         "release_date": year,
-        "season_number": 0,
+        # 普通 CMS 的季号以片名为准（如「现在就出发 第四季」/「名侦探学院 第十季」）；
+        # 源站 episode 上的 season 常是 0/1，会把第 N 季显示成第 1 季或特别内容。
+        "season_number": (title_season_number(title)
+                          if typ == "TV"
+                          and b.get("locator", {}).get("kind") != "t4" else 0),
         "episode_number": 0,
         "air_date": year,
         "number_of_seasons": _season_count(b) if typ == "TV" else 0,
@@ -258,12 +576,14 @@ def detail_item(b: dict) -> dict:
     # TMDB 富化：仅读缓存（命中才用），并后台异步补全，绝不阻塞详情返回。
     try:
         import tmdb
-        _tm = tmdb.enrich(b) if tmdb.enabled() else None
+        # 批4：详情页单片强制富化（force），搜索/来源站进详情也能拿到
+        # 豆瓣/TMDB 高清海报；仅读缓存+后台补齐，不阻塞详情返回。
+        _tm = tmdb.enrich(b, force=True) if tmdb.enabled() else None
     except Exception:
         _tm = None
     guid = b["guid"]
     title = _f(b, "title")
-    year = _f(b, "year")
+    year = clean_year(_f(b, "year"))
     overview = (_tm.get("overview") if _tm else "") or _f(b, "overview")
     actor = _f(b, "actor")
     if _tm and _tm.get("cast"):
@@ -271,7 +591,7 @@ def detail_item(b: dict) -> dict:
                            if c.get("name"))
     director = (_tm.get("director") if _tm else "") or _f(b, "director")
     typ = fnos_type(b)
-    nep = _ep_count(b)
+    nep = display_ep_count(b)
     # 飞牛详情模型的 genres 契约是整型类型 ID，豆瓣/TMDB 给的是名称字符串；
     # 直接下发会让 iOS/TV 整页 fromJson 失败（HTTP 200 也显示“无数据”）。
     # 在线虚拟库没有官方类型 ID，模型字段只保留合法整型；名称放简介中展示。
@@ -284,12 +604,31 @@ def detail_item(b: dict) -> dict:
     ov = overview + (f"\n\n类型：{_genre_text}" if _genre_text else "") + \
         (f"\n\n主演：{actor}" if actor else "") + \
         (f"\n导演：{director}" if director else "")
-    _poster_url = (_tm.get("poster") if _tm and _tm.get("poster")
-                   else _f(b, "poster"))
-    _backdrop_url = (_tm.get("backdrop") if _tm and _tm.get("backdrop")
-                     else _f(b, "poster"))
-    _vote = (str(_tm.get("vote_average")) if _tm and _tm.get("vote_average")
-             else (_f(b, "score", "0") or "0"))
+    # 详情页图源与列表卡统一：热门四库/海量四库优先豆瓣/ TMDB 的正式海报，
+    # 未命中再回资源站原图（preferred_cover 内含这条优先级与 TMDB 图床兜底）。
+    _meta_poster = ((_tm.get("poster") if _tm else "") or "")
+    if _meta_poster and not _douban_cover_ok(_meta_poster) \
+            and "image.tmdb.org" not in _meta_poster:
+        # 豆瓣无封面时的灰色默认图，当没有处理，继续用四库/源站策略。
+        _meta_poster = ""
+    _meta_backdrop = (_tm.get("backdrop") if _tm else "") or ""
+    _pref_cover = preferred_cover(b)
+    _poster_url = _detail_cover(b, _meta_poster or _pref_cover)
+    _backdrop_url = _detail_cover(
+        b, _meta_backdrop or _meta_poster or _pref_cover)
+    _vote = vote_average(_tm.get("vote_average") if _tm else None) \
+        or vote_average(_f(b, "score"))
+    # duration 是客户端进度条的总时长（秒）。此前恒为 0，客户端只能回退到
+    # 默认 60 秒，表现为“进度条只有 1 分钟”；有 TMDB 片长时按分钟折算填充。
+    try:
+        _runtime = int((_tm.get("runtime") if _tm else 0) or 0)
+    except (TypeError, ValueError):
+        _runtime = 0
+    if not _runtime:
+        try:
+            _runtime = int(float(_f(b, "runtime") or 0))
+        except (TypeError, ValueError):
+            _runtime = 0
     return {
         "guid": guid,
         "imdb_id": "",
@@ -299,23 +638,31 @@ def detail_item(b: dict) -> dict:
         "title": title,
         "logos": "",
         "original_title": (_tm.get("original_title") if _tm else "") or "",
-        "backdrops": _poster(_backdrop_url),
-        "posters": _poster(_poster_url),
+        # 批4：详情大图带 hd=1，海报代理据此升级图床尺寸（豆瓣 l_ratio/
+        # TMDB w780），不再把 270px 列表小图拉伸到详情头图；升级失败
+        # 代理自动回退原图。列表卡不带 hd，保持小图秒开。
+        # 不走 _cover：它会把 TMDB 高清图换成片名占位；TMDB 拉不到时
+        # 由 token alt 回退源站封面（海报代理 hd 失败链）。
+        "backdrops": _hd_poster(_poster_titled(_backdrop_url, title, year, alt=_pref_cover)),
+        "posters": _hd_poster(_poster_titled(_poster_url, title, year, alt=_pref_cover)),
         "poster_width": 0,
         "poster_height": 0,
         "vote_average": _vote,
         "genres": _genre_ids,
         "content_ratings": "",
-        "release_date": (_tm.get("release_date") if _tm and _tm.get("release_date")
+        "release_date": ((_tm.get("release_date") if _tm else "")
+                         if _tm and clean_year(_tm.get("release_date"))
                          else year),
-        "runtime": (_tm.get("runtime") if _tm else 0) or 0,
+        "runtime": _runtime,
         "production_countries": [_f(b, "area")] if _f(b, "area") else [],
         "overview": ov,
         "is_favorite": 0,
         "is_watched": 0,
         "watched_ts": 0,
         "air_date": year,
-        "season_number": 0,
+        "season_number": (title_season_number(title)
+                          if typ == "TV"
+                          and b.get("locator", {}).get("kind") != "t4" else 0),
         "number_of_seasons": _season_count(b) if typ == "TV" else 0,
         "number_of_episodes": nep,
         "local_number_of_episodes": 0,
@@ -329,7 +676,7 @@ def detail_item(b: dict) -> dict:
         "ancestor_name": "🌐在线资源",
         "ancestor_category": typ,
         "play_item_guid": guid,
-        "duration": 0,
+        "duration": _runtime * 60,
         "logic_type": 0,
         "status": "在线",
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
@@ -341,7 +688,7 @@ def _base_item(**kw):
         "guid": "", "lan": "zh-CN", "imdb_id": "", "trim_id": "", "tv_title": "",
         "parent_guid": "", "parent_title": "", "title": "", "type": "Episode",
         "poster": "", "poster_width": 0, "poster_height": 0, "is_favorite": 0,
-        "watched": 0, "watched_ts": 0, "vote_average": "0",
+        "watched": 0, "watched_ts": 0, "vote_average": 0.0,
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
         "release_date": "", "season_number": 1, "episode_number": 0, "air_date": "",
         "number_of_seasons": 0, "number_of_episodes": 0,
@@ -375,11 +722,19 @@ def episode_item(ep: dict, b: dict | None = None) -> dict:
         season_number=ep.get("season", 1),
         episode_number=ep.get("episode_number", ep.get("index", 0) + 1),
         can_play=1, play_item_guid=eg, play_error="",
+        duration=int(float(ep.get("duration") or 0)),
         media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
         audio_guid="", subtitle_guid="")
     # 仅 T4 真实剧集附加系列 metadata（含 posters/backdrops/简介）；普通 CMS 集卡保持精简
     if b and b.get("locator", {}).get("kind") == "t4":
         data.update(_series_metadata(b))
+    # 已知真实片长带给 item：播放器靠它换算续播边界，0 会被判成从头播。
+    try:
+        _epd = int(ep.get("duration") or 0)
+    except (TypeError, ValueError):
+        _epd = 0
+    if _epd > 0:
+        data["duration"] = _epd
     return data
 
 
@@ -410,36 +765,56 @@ def season_title(number: int) -> str:
     return f"第 {number} 季" if number else "特别内容"
 
 
-def episode_list(b: dict, season: int | None = None) -> list[dict]:
+def episode_list(b: dict, season: int | None = None,
+                 line: str | None = None) -> list[dict]:
     """伪造 GET /episode/list/:seasonGuid -> 每一集。"""
     import store as _st
     guid = b["guid"]
-    line = _st.store.best_line(guid)
+    is_t4 = b.get("locator", {}).get("kind") == "t4"
+    # 固定线路选集必须取该线路自己的集列表（标题/顺序/集数与固定线路一致）；
+    # 未指定或该线不在 brief 中时沿用默认最优线。
+    if line and not is_t4 and line in (b.get("lines") or {}):
+        use_line = line
+    else:
+        use_line = _st.store.best_line(guid)
     # 必须与 store._direct_eps 的过滤完全一致（direct 或可按需解析的 resolve 页），
     # 否则 episode/list 的第 i 张卡与 store 用同一 episode_guid(guid,"",i) 建立的
     # 集索引错位：点第 k 集播另一集，甚至 404。
-    if b.get("locator", {}).get("kind") == "t4":
+    if is_t4:
         eps = [_st.store.get_episode(eg) for eg in _st.store.tv_episode_guids(guid)]
         eps = [e for e in eps if season is None or e["season"] == season]
     else:
-        eps = [e for e in b["lines"].get(line, [])
+        eps = [e for e in (b.get("lines") or {}).get(use_line, [])
                if e.get("direct") or e.get("resolve")]
     out = []
-    is_t4 = b.get("locator", {}).get("kind") == "t4"
     season_count = _season_count(b)
+    cms_season = None if is_t4 else title_season_number(_f(b, "title"))
     # 普通 CMS 剧集卡保持精简负载（不附 posters/backdrops/系列简介），与原 CMS 形状一致；
     # 仅 T4 真实剧集附加系列 metadata（季元数据需要）。
     metadata = _series_metadata(b) if is_t4 else None
     for i, e in enumerate(eps):
         eg = e.get("ep_guid") or _st.store.episode_guid_at(guid, i)
-        sn = e.get("season", 1)
+        if is_t4:
+            sn = e.get("season", 1)
+            ep_no = e.get("episode_number", i + 1)
+        else:
+            sn = cms_season
+            ep_no = (e.get("episode_number") or e.get("number") or (i + 1))
+            try:
+                ep_no = int(ep_no)
+            except (TypeError, ValueError):
+                ep_no = i + 1
+            if ep_no <= 0:
+                ep_no = i + 1
         out.append(_base_item(
             guid=eg, type="Episode",
             title=e.get("ep_title") or e.get("title") or f"第{i+1}集",
             parent_guid=season_guid(guid, sn), parent_title=season_title(sn),
             tv_title=_f(b, "title"), season_number=sn,
-            episode_number=e.get("episode_number", i + 1),
-            number_of_seasons=season_count, can_play=1, poster=_poster(_f(b, "poster")),
+            episode_number=ep_no,
+            number_of_seasons=season_count, can_play=1,
+            poster=_poster_titled(_cover(b, _f(b, "poster")),
+                                  _f(b, "title"), _f(b, "year")),
             media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
             audio_guid="", subtitle_guid=""))
         if metadata is not None:
@@ -490,6 +865,12 @@ def episode_stream_list(ep: dict) -> dict:
     mg = ep_media_guid(eg)
     vg = ep_video_guid(eg)
     title = ep.get("ep_title", "episode")
+    # 真实片长（relay 探测/缓存命中）下发到 video_stream：客户端进度条总量
+    # 与续播定位都依赖它，缺省 0 会让进度条按默认 60s 显示。
+    try:
+        _dur = int(ep.get("duration") or 0)
+    except (TypeError, ValueError):
+        _dur = 0
     # 与单集相同的 file/video 结构，但 guid 绑定到该集
     return {
         "files": [{
@@ -505,7 +886,7 @@ def episode_stream_list(ep: dict) -> dict:
             "height": 1080, "coded_width": 0, "coded_height": 0,
             "display_aspect_ratio": "16:9", "pix_fmt": "yuv420p", "level": "40",
             "color_space": "", "color_transfer": "", "color_primaries": "",
-            "duration": 0, "dv_profile": 0, "refs": 1, "r_frame_rate": "25 fps",
+            "duration": _dur, "dv_profile": 0, "refs": 1, "r_frame_rate": "25 fps",
             "avg_frame_rate": "25 fps", "bits_per_raw_sample": "8", "bps": 0,
             "progressive": 1, "bit_depth": 8, "wrapper": "HLS", "create_time": 0,
             "update_time": 0, "rotation": 0, "ext1": 0, "is_bluray": False,
@@ -552,7 +933,7 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     """
     is_ep = bool(ep)
     title = _f(brief, "title")
-    year = _f(brief, "year")
+    year = clean_year(_f(brief, "year"))
     if is_ep:
         item_guid = ep["ep_guid"]
         typ = "Episode"
@@ -572,7 +953,6 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     # 已看完（进度≥95%）则从0开始，不占继续观看
     if dur and ts >= dur * 0.95:
         ts = 0
-    cover = _poster(_f(brief, "poster"))
     # 飞牛「继续观看/播放历史」按横幅排版，实际取图字段在不同端不一致，
     # 三个图片字段统一指向 16:9 横图，保证无论客户端读 poster/posters/backdrops
     # 都拿到横幅；竖幅封面仍保留在详情/海报墙。
@@ -583,9 +963,9 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     except Exception:
         _tm = None
     if _tm and _tm.get("backdrop"):
-        landscape = _poster(_tm["backdrop"])
+        landscape = _poster_titled(_tm["backdrop"], title, year)
     else:
-        landscape = _backdrop(_f(brief, "poster"))
+        landscape = _backdrop(_f(brief, "poster"), title, year)
     return {
         "guid": item_guid,
         "lan": "zh-CN", "imdb_id": "",
@@ -600,7 +980,7 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
         "poster_width": 0, "poster_height": 0,
         "runtime": int(dur / 60) if dur else 0,
         "is_favorite": 0, "watched": 0, "watched_ts": 0,
-        "vote_average": _f(brief, "score", "0") or "0",
+        "vote_average": vote_average(_f(brief, "score")),
         "media_stream": {"resolutions": None, "audio_type": None,
                          "color_range_type": None},
         "season_number": season_number,

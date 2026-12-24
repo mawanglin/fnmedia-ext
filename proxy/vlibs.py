@@ -36,6 +36,7 @@ _STANDALONE_PREFIX = "fnmedia-standalone:"
 _GUARD_LIB_PREFIX = "fnmedia-guard:"
 _GUARD_NATIVE_GUID = hashlib.md5(b"fnmedia-guardnative:root").hexdigest()
 _XLIB_LIB_PREFIX = "fnmedia-xlib:"
+_AGG_LIB_PREFIX = "fnmedia-agglib:"
 _T4_GUID = hashlib.md5(b"fnmedia-t4-browse").hexdigest()
 
 # 库类型（固定/组开关）与 key 前缀
@@ -45,6 +46,7 @@ K_GUARD_NATIVE = "guard-native"
 K_STANDALONE = "standalone"
 K_GUARD = "guard"
 K_XLIB = "xlib"
+K_AGG = "agg"            # 聚合媒体库（多张独立库合并）
 K_T4 = "t4"
 
 
@@ -76,6 +78,13 @@ def key_of_guid(guid: str) -> str | None:
     for cat, g in CATALOG_LIB_GUIDS.items():
         if g == guid:
             return make_key(K_CATALOG, cat)
+    # 细分类目录继承海量库的隐藏/权限闸门（按粗类键），不新开权限面。
+    if str(guid).startswith("fnmedia-cat-lib:"):
+        import catalog as _cat
+        _fk = str(guid)[len("fnmedia-cat-lib:"):]
+        if _fk.startswith("__all__:"):
+            return make_key(K_CATALOG, _fk.split(":", 1)[1])
+        return make_key(K_CATALOG, _cat.catalog.fine_coarse(_fk))
     if guid == _GUARD_NATIVE_GUID:
         return K_GUARD_NATIVE
     return None
@@ -124,6 +133,38 @@ def lib_placement_default() -> str:
 
 def lib_anchor() -> str:
     return str(config.get().get("lib_anchor", "") or "")
+
+
+def apply_placement(dbs: list, block: list, placement: str,
+                    anchor: str = "") -> list:
+    """把虚拟库 block 合入本地库列表，并按最终顺序归一 sort_num。
+
+    飞牛影视列表按 sort_num 降序渲染：若只改数组位置不改 sort_num，App 仍会把虚拟库
+    顶回原位（「插到指定本地库之后」曾因此完全不生效）。这里让 sort_num 与数组顺序
+    严格一致，无论客户端按数组还是按 sort_num 排，结果都一样。
+    """
+    out = [d for d in (dbs or []) if isinstance(d, dict)]
+    block = [d for d in (block or []) if isinstance(d, dict)]
+    # 本地库先按上游自己的 sort_num 降序排，保证它们的相对顺序与 App 展示一致
+    if out and all("sort_num" in d for d in out):
+        try:
+            out.sort(key=lambda d: -float(d.get("sort_num") or 0))
+        except Exception:
+            pass
+    if placement == "after":
+        pos = next((i for i, d in enumerate(out) if d.get("guid") == anchor), -1)
+        if pos >= 0:
+            out[pos + 1:pos + 1] = block
+        else:
+            out.extend(block)   # 锚点库不存在（被删/改名/未选）→ 放到本地库之后
+    elif placement == "back":
+        out.extend(block)
+    else:  # front（缺省）
+        out[0:0] = block
+    total = len(out)
+    for i, d in enumerate(out):
+        d["sort_num"] = (total - i) * 1000
+    return out
 
 
 def order_index(key: str) -> int:
@@ -197,4 +238,3 @@ def account_online_allowed(user: dict) -> bool:
         return bool(config.get().get("acl_default_online", True))
     # 已配置账号：用其授权里的特殊标记 "__online__" 决定
     return "__online__" in allow
-

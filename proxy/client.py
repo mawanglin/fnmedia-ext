@@ -6,7 +6,15 @@
     * TV/盒子（Flutter，UA 含 com.trim.tv，okHttp 栈）最严格——卡片字段必须是它
       真实本地库字段集合的子集，status 必须是数字枚举串、日期必须 yyyy-MM-dd，
       多余字段或形态不符会让整页 fromJson 失败（整库“加载失败/无法播放”）。
-    * iOS/Android 手机端（com.trim.media.ios、Dalvik/okhttp、Alamofire、Dart）较宽松。
+    * iOS（com.trim.media.ios，Flutter/Alamofire）与 TV 同为 Flutter 严格模型：
+      genres 必须是整型 ID、status 数字串、日期 yyyy-MM-dd；下发字符串标签/
+      「在线」status/年份日期会整页 fromJson 失败（2026-12-23 iOS 真机实证：
+      热门电影「网络异常」、搜索无结果，服务端均 HTTP 200 且有数据）。
+    * Android 手机端（Dalvik/okhttp、Dart）与 iOS/TV 同为 Flutter 严格模型
+      （2026-12-23 MuMu 安卓模拟器实证：热门电影「无数据」计数 0、搜索无
+      结果，服务端 HTTP 200 且有数据；当时 Android 仍下发 float
+      vote_average、字符串 genres、「豆瓣热榜」status、纯年份日期）。
+    * 鸿蒙端同为 Flutter 客户端，按严格模型处理。
     * Web（trimemedia-web）最宽松。
 
 本模块只做“识别 + 规整动作开关”，不发网络请求、无副作用，便于在每个出口统一调用。
@@ -30,6 +38,7 @@ from datetime import date, datetime
 TV = "tv"            # 电视 / 盒子（Flutter，严格模型）
 ANDROID = "android"  # 安卓手机 / 平板原生
 IOS = "ios"          # iPhone / iPad
+HARMONY = "harmony"  # 鸿蒙（HarmonyOS NEXT）影视客户端 com.trim.media.ohar
 WEB = "web"          # 网页版
 UNKNOWN = "unknown"  # 其它 / 未能识别（按宽松处理，避免误伤）
 
@@ -45,7 +54,7 @@ class Client:
 
     @property
     def label(self) -> str:
-        return {TV: "TV", ANDROID: "Android", IOS: "iOS",
+        return {TV: "TV", ANDROID: "Android", IOS: "iOS", HARMONY: "鸿蒙",
                 WEB: "Web", UNKNOWN: "?"}.get(self.kind, "?")
 
 
@@ -55,28 +64,48 @@ def parse_user_agent(ua: str | None) -> Client:
     s = (ua or "").strip()
     low = s.lower()
 
+    # 0) 鸿蒙（HarmonyOS NEXT）影视客户端：bundle 为 com.trim.media.ohar，UA 里
+    # 系统段常是 Unknown，只剩 Flutter 栈，若不前置识别会落到通用 Flutter 分支被
+    # 当成 Android。该端原生播放器不会补全相对 play_link，需要独立画像。
+    if ("com.trim.media.ohar" in low or "openharmony" in low
+            or "harmonyos" in low or re.search(r"\bohar\b", low)):
+        return Client(HARMONY, s, is_mobile=True)
+
     # 1) TV/盒子：com.trim.tv 是 Android TV 可靠标识；FnTV/com.fn.tv 与 tvOS
     # 是 Apple TV 标识，必须先于 Alamofire/iOS 判定，否则整库 JSON 模型不匹配。
     if ("com.trim.tv" in low or "trim.tv" in low or "com.fn.tv" in low
             or "tvos" in low or low.startswith("fntv/")):
         return Client(TV, s, is_tv=True, strict_card=True)
 
-    # 2) iOS：bundle 标识最可靠；再退到系统/网络栈线索。
-    if "com.trim.media.ios" in low or "iphone" in low or "ipad" in low \
-            or "alamofire" in low:
-        return Client(IOS, s, is_mobile=True)
-
-    # 3) Web：飞牛 web 资产会带自定义标识；普通浏览器（含 Mozilla + 不是上面各端）
-    #    在媒体播放链路上极少直接打到插件（web 走浏览器），单列以便观测。
-    if "trimemedia-web" in low:
+    # 2) 浏览器 Web 必须先于移动系统线索判定：iPhone/iPad/Android 浏览器 UA
+    #    同样含 iphone/ipad/android，但它们是 Web 播放器（走 preset/main HLS），
+    #    不是原生 App。若误判 iOS，播放会被改道 MKV relay 转封装，Web 端
+    #    直接「播放失败/未知错误」（2026-12-23 真机复测实证）。原生 App 的
+    #    UA 不带 Mozilla/浏览器引擎标识（bundle/Alamofire/Dalvik/Dart），
+    #    故以 Mozilla + 浏览器引擎为 Web 的可靠判据。
+    if "trimemedia-web" in low or ("mozilla" in low and (
+            "applewebkit" in low or "safari" in low or "chrome" in low
+            or "firefox" in low or "edg/" in low)):
         return Client(WEB, s, is_web=True)
+
+    # 3) iOS 原生：bundle 标识最可靠；再退到系统/网络栈线索（无浏览器标识时）。
+    if ("com.trim.media.ios" in low or "com.trim.app.ios" in low
+            or "iphone" in low or "ipad" in low
+            or "alamofire" in low):
+        # iOS 与 TV 同走严格卡片规整（白名单裁剪 + status/日期归一）：
+        # 榜单卡 genres 字符串标签、status「豆瓣热榜/在线」、release_date
+        # 纯年份都会让原生端整页解析失败。Web 不受影响。
+        return Client(IOS, s, is_mobile=True)
 
     # 4) Android 手机/平板：Dalvik/ART 运行时 UA；裸 okhttp 多为安卓原生网络栈。
     #    注意：TV 的 UA 也含 okHttp，但已在第 1 步优先拦截，不会落到这里。
+    #    Android 与 iOS/TV 同为 Flutter 严格模型，必须走严格卡片规整
+    #    （2026-12-23 安卓模拟器实证，见模块 docstring）。
     if "dalvik" in low or "android" in low or low.startswith("okhttp"):
         return Client(ANDROID, s, is_mobile=True)
 
-    # 5) Dart/Flutter 通用网络栈（未带 bundle 标识）：手机端常见，按宽松手机处理。
+    # 5) Dart/Flutter 通用网络栈（未带 bundle 标识）：原生 Flutter 客户端，
+    #    同样按严格模型处理。
     if "dart/" in low or "flutter/" in low:
         return Client(ANDROID, s, is_mobile=True)
 
@@ -85,6 +114,31 @@ def parse_user_agent(ua: str | None) -> Client:
         return Client(WEB, s, is_web=True)
 
     return Client(UNKNOWN, s)
+
+
+def mobile_lib_category(client: Client, category: str | None) -> str:
+    """手机端虚拟库 category 呈现。
+
+    2026-12-23 真机日志对比（1.4.85）：TV 打开热门电影（category=Movie）
+    正常发库页 item/list 并显示 160 项；Android/iOS 手机端打开同一库时
+    item/mdb/tag/list 均 HTTP 200，之后不再发库页 item/list，整页
+    「网络异常」计数 0。而 category=Mix 的动漫新番/热门综艺，iOS 打开后
+    正常发库页 item/list。手机端 Movie/TV 库页与 Mix 库页走不同页面逻辑，
+    前者在虚拟库（无官方筛选维度/dir_list 为空）上断在发 item/list 之前。
+    故手机端把虚拟库 category 一律呈现为 Mix（与卡片 ancestor_category
+    一致），内容/分页不变；TV/Web 保持 Movie/TV 原样不回归。
+    """
+    cat = str(category or "")
+    if getattr(client, "is_mobile", False) and cat in ("Movie", "TV"):
+        return "Mix"
+    return cat
+
+
+def jump_list_for(client: Client):
+    """item/list 信封 jump_list：官方形态为列表（Web 以 ?? [] 兜底、T4 下钻
+    返回真实 trail 列表）。手机端严格模型对 null 整页解析失败的风险高于
+    TV/Web，故手机端下发空数组，其余端保持既有 null 不回归。"""
+    return [] if getattr(client, "is_mobile", False) else None
 
 
 # --------------------------------------------------------------- 出口规整
@@ -96,7 +150,7 @@ def parse_user_agent(ua: str | None) -> Client:
 TV_CARD_KEEP = (
     "guid", "video_guid", "lan", "imdb_id", "trim_id", "tv_title",
     "parent_guid", "parent_title", "title", "type", "poster",
-    "posters", "backdrops",
+    "posters", "backdrops", "poster_width", "poster_height", "genres",
     "is_favorite", "watched", "watched_ts", "vote_average", "media_stream",
     "release_date", "season_number", "episode_number", "air_date",
     "number_of_seasons", "number_of_episodes",
@@ -130,18 +184,62 @@ def _strict_date(v) -> str:
     return ""
 
 
+def _strict_vote(v) -> str:
+    """官方卡片契约 vote_average 是字符串（Web 端 schema: string, default "0"；
+    1.4.74 及以前全部卡片亦为字符串）。1.4.76 为修 Web NaN 改成 float 后，
+    iOS/TV Flutter 严格模型整页 fromJson 失败：热门库网络异常、搜索无结果，
+    服务端却 HTTP 200 且有数据（2026-12-23 真机实证）。严格端一律回字符串，
+    Web 保持 float 不受影响。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "0"
+    if f != f or f in (float("inf"), float("-inf")) or f <= 0:
+        return "0"
+    return f"{f:.1f}"
+
+
+def _strict_genres(v) -> list:
+    """官方 genres 是整型 ID 数组；字符串标签（豆瓣 tags/类型名）必须剥离，
+    但键本身要保留为空数组，缺键在严格模型里同样可能整页失败。"""
+    if not isinstance(v, list):
+        return []
+    return [x for x in v if isinstance(x, int) and not isinstance(x, bool)]
+
+
 def normalize_card(row: dict, client: Client) -> dict:
     """按端规整“媒体库/搜索列表卡片”。
 
-    仅对 TV 严格模型做白名单裁剪 + 枚举/日期规整；其它端原样返回（它们更宽松，
+    仅对 TV/iOS 严格模型做白名单裁剪 + 枚举/日期规整；其它端原样返回（它们更宽松，
     额外字段无害，裁剪反而会丢信息）。对单条与列表都安全（不修改入参）。
     """
     if not isinstance(row, dict):
         return row
+    if getattr(client, "is_mobile", False):
+        # 1.4.88 最后对照：手机端卡片整体回退 1.4.74 宽松形态（Jan 确认
+        # 当时能用）。1.4.74 手机端不做白名单裁剪/枚举/日期规整，字段
+        # 集合与类型原样下发；唯一与当前构造器的差异是 vote_average
+        # 当时为字符串（1.4.76 改 float），故仅把评分回字符串，其余
+        # genres/status/release_date 等一律按 1.4.74 原样。TV 严格
+        # 规整与 Web float 均不变。
+        if "vote_average" not in row:
+            return row
+        out = dict(row)
+        out["vote_average"] = _strict_vote(row.get("vote_average"))
+        return out
     if not client.strict_card:
         return row
     out = {k: row[k] for k in TV_CARD_KEEP if k in row}
     out["status"] = "1"
+    out["vote_average"] = _strict_vote(row.get("vote_average"))
+    out["genres"] = _strict_genres(row.get("genres"))
+    # 官方 schema 中 posters/backdrops/poster_width/poster_height 为带默认值的
+    # 必备键；榜单/搜索卡构造时只有 poster，严格端补齐同值/0，不缺键。
+    out.setdefault("poster", "")
+    out.setdefault("posters", out.get("poster") or "")
+    out.setdefault("backdrops", out.get("poster") or "")
+    out.setdefault("poster_width", 0)
+    out.setdefault("poster_height", 0)
     # 仅在原卡确实带日期键时才输出（补成完整日期）；缺键给空串而非字符串 "None"，
     # 否则比缺键更易触发严格模型解析失败。
     if "release_date" in row:
@@ -166,8 +264,8 @@ def normalize_card(row: dict, client: Client) -> dict:
 
 
 def normalize_cards(rows, client: Client):
-    """批量规整列表卡片；非严格端零拷贝原样返回。"""
-    if not rows or not client.strict_card:
+    """批量规整列表卡片；Web/未知端零拷贝原样返回，手机端仅评分回字符串。"""
+    if not rows or not (client.strict_card or getattr(client, "is_mobile", False)):
         return rows
     return [normalize_card(r, client) for r in rows]
 
@@ -183,9 +281,23 @@ def normalize_detail(obj, client: Client):
     才能进入播放页，故这里【绝不裁剪字段】，只把 TV 严格端会解析失败的形态归一：
       * 年份/日期/空值 -> 合法 yyyy-MM-dd 或空串，状态与列表枚举一致。
       * 递归处理内嵌的 item / Episode / Season 对象与列表。
-    手机/iOS/Web 原样返回。返回新对象，不修改入参。
+    Web 原样返回；原生端（iOS/Android/TV/鸿蒙）只归一日期/status/vote/genres。
+    返回新对象，不修改入参。
     """
-    if not client.strict_card or not isinstance(obj, dict):
+    if not isinstance(obj, dict):
+        return obj
+    if getattr(client, "is_mobile", False):
+        # 1.4.88：手机端详情同列表卡回退 1.4.74 形态——不规整日期/
+        # status/genres，仅 vote_average 回字符串（递归内嵌对象）。
+        def _vote_only(o):
+            if isinstance(o, dict):
+                return {k: (_strict_vote(v) if k == "vote_average"
+                            else _vote_only(v)) for k, v in o.items()}
+            if isinstance(o, list):
+                return [_vote_only(v) for v in o]
+            return o
+        return _vote_only(obj)
+    if not client.strict_card:
         return obj
 
     def _norm(o):
@@ -196,6 +308,10 @@ def normalize_detail(obj, client: Client):
                     x[k] = _strict_date(v)
                 elif k == "status":
                     x[k] = "1"
+                elif k == "vote_average":
+                    x[k] = _strict_vote(v)
+                elif k == "genres":
+                    x[k] = _strict_genres(v)
                 else:
                     x[k] = _norm(v)
             return x
@@ -204,5 +320,4 @@ def normalize_detail(obj, client: Client):
         return o
 
     return _norm(obj)
-
 

@@ -43,7 +43,7 @@ class PersonListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["list"][0]["person_guid"], "tmdb-person-11")
         self.assertEqual(data["list"][0]["job"], "Actor")
         self.assertEqual(data["list"][0]["role"], "角色甲")
-        self.assertTrue(data["list"][0]["profile_path"].startswith("/online/"))
+        self.assertTrue(data["list"][0]["profile_path"].startswith("/v/api/v1/sys/img/online/"))
 
     async def test_chart_unbound_also_supported(self):
         chart = {"cat": "movie", "title": "热门片", "year": "2026"}
@@ -142,7 +142,7 @@ class HistoryBackdropTests(unittest.TestCase):
         with patch.object(tmdb, "enabled", return_value=True), \
                 patch.object(tmdb, "enrich", return_value={"backdrop": url}):
             card = inject.history_item(brief, {"ts": 1, "duration": 100})
-        expected = inject._poster(url)
+        expected = inject._poster_titled(url, "热门片", "2026")
         self.assertEqual(card["backdrops"], expected)
         self.assertEqual(card["poster"], expected)
         self.assertNotIn("crop=16x9", card["backdrops"])

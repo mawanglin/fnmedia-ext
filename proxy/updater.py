@@ -17,8 +17,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -57,33 +60,183 @@ _STATE: dict = {
     "installed_path": "",  # 已落盘待/正在安装的 fpk
     "updated_version": "",
     "finished_at": 0.0,
+    "apply_result_path": "",
+    "install_started": 0.0,
+    "work_dir": "",
+    "update_unit": "",
 }
 
 _ROOT = Path(__file__).resolve().parent.parent
 _STATE_FILE = Path("/tmp/fnmedia-update/state.json")
 _APPLY_RESULT_FILE = Path("/tmp/fnmedia-update/apply-result")
+_BASE_DIR = Path("/tmp/fnmedia-update")
+_SAFE_UPDATE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+# installing 看门狗：脚本启动后超过该秒数仍无结果且瞬态单元已不在 → 判失败。
+_INSTALL_WATCHDOG_SEC = 600
+# “安装完成”只作为短暂提示；过期后回到 idle，避免管理页永久显示“正在重启”。
+_DONE_TTL = 180
+# 本进程启动时刻；用于判断 installing 状态是否已经历过一次服务重启（新进程启动会晚于脚本 install_started）。
+_PROCESS_STARTED_AT = time.time()
+
+
+def _check_update_name(name: str, kind: str) -> str:
+    """version/asset 名白名单校验：杜绝把任意字符串带进 bash/路径。"""
+    name = str(name or "")
+    if not _SAFE_UPDATE_NAME.fullmatch(name):
+        raise ValueError(f"非法{kind}名（仅允许 A-Za-z0-9._-）：{name!r}")
+    return name
+
+
+def _current_euid() -> int | None:
+    """当前有效用户 id；Windows 无 geteuid，返回 None 以跳过属主校验。"""
+    getter = getattr(os, "geteuid", None)
+    return getter() if getter is not None else None
+
+
+def _chmod_private(path: Path) -> None:
+    """尽力收紧权限到 0700；Windows 上 chmod 语义有限，失败不阻断落盘。"""
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _ensure_base_dir() -> Path:
+    """安全创建/校验持久进度目录：本进程属主、0700、拒绝符号链接。"""
+    if _BASE_DIR.is_symlink():
+        raise RuntimeError(f"{_BASE_DIR} 是符号链接，拒绝使用")
+    _BASE_DIR.mkdir(parents=True, exist_ok=True)
+    st = _BASE_DIR.lstat()
+    uid = _current_euid()
+    if uid is not None and st.st_uid != uid:
+        raise RuntimeError(f"{_BASE_DIR} 属主非本进程，拒绝使用")
+    _chmod_private(_BASE_DIR)
+    return _BASE_DIR
+
+
+def _new_work_dir() -> Path:
+    """每次更新一个私有随机工作目录（0700、属主校验），防校验-执行竞态替换。"""
+    base = _ensure_base_dir()
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=str(base)))
+    st = work.lstat()
+    uid = _current_euid()
+    if work.is_symlink() or (uid is not None and st.st_uid != uid):
+        raise RuntimeError("更新工作目录属主/类型异常，已中止")
+    _chmod_private(work)
+    return work
+
+
+def _unit_active(unit: str) -> bool:
+    if not unit or not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(["systemctl", "is-active", "--quiet", unit],
+                           timeout=5)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _persist() -> None:
     """把进度落盘：安装会重启服务，重启后管理页仍能读到“已完成/失败”。"""
     try:
-        _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_base_dir()
         snap = {k: _STATE.get(k) for k in (
             "last_check", "last_error", "info", "status", "progress",
-            "installed_path", "updated_version", "finished_at")}
-        tmp = _STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(_STATE_FILE)
+            "installed_path", "updated_version", "finished_at",
+            "apply_result_path", "install_started", "work_dir", "update_unit")}
+        fd, tmp = tempfile.mkstemp(dir=str(_STATE_FILE.parent),
+                                   prefix=".state.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(snap, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, str(_STATE_FILE))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     except Exception:  # noqa: BLE001
         pass
 
 
 def _apply_result_text() -> str:
     try:
-        return _APPLY_RESULT_FILE.read_text(encoding="utf-8").strip()
+        p = _STATE.get("apply_result_path") or str(_APPLY_RESULT_FILE)
+        return Path(p).read_text(encoding="utf-8").strip()
     except Exception:
         return ""
 
+
+def _state_file_mtime() -> float:
+    """落盘进度文件的最后修改时间；用于旧状态缺少 install_started 时的兜底计时。"""
+    try:
+        return _STATE_FILE.stat().st_mtime
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _matched_release_version(snap: dict) -> str:
+    """当前运行版本是否已是本次更新目标（返回匹配到的目标版本，否则空串）。"""
+    cur = current_version()
+    if not cur:
+        return ""
+    cands = [snap.get("updated_version")]
+    info = snap.get("info")
+    if isinstance(info, dict):
+        cands.append(info.get("version"))
+    for v in cands:
+        v = str(v or "").strip()
+        if v and _full_key(v) == _full_key(cur):
+            return v
+    return ""
+
+
+def _restarted_into_target(snap: dict) -> str:
+    """服务已在升级脚本启动后重启，且当前运行版本已是目标版本 → 安装实际完成。
+
+    有些环境（旧状态残留、结果文件被清理、脚本结果路径丢失）下 apply-result
+    可能不存在；此时只要新版本进程已经跑起来，就不该再让用户等 600s 看门狗。
+    只认本进程启动晚于 install_started 的情况，避免旧进程在停服前误判完成。
+    """
+    try:
+        started = float(snap.get("install_started") or 0)
+    except Exception:  # noqa: BLE001
+        started = 0.0
+    if not started or started > _PROCESS_STARTED_AT:
+        return ""
+    return _matched_release_version(snap)
+
+
+
+def _watchdog_timeout(snap: dict) -> tuple[str, str] | None:
+    """安装阶段看门狗：脚本无结果且（单元已退出 / 超时过久）时判定失败。
+
+    issue #156：脚本被 kill/OOM 时不会写 apply-result，若不在这里兜底，
+    installing 会永久卡住，管理页只能一直显示「等待执行结果确认…」。
+    issue #160：旧版本在升级脚本停服前可能只落盘了 status=installing 而没写
+    install_started/apply_result_path，此时不能返回 None 永久卡死，应以
+    state.json 的 mtime 兜底计时。
+    """
+    started = float(snap.get("install_started") or 0)
+    if not started:
+        started = _state_file_mtime()
+    if not started:
+        return None
+    elapsed = time.time() - started
+    if elapsed <= _INSTALL_WATCHDOG_SEC:
+        return None
+    active = _unit_active(snap.get("update_unit") or "")
+    if active and elapsed <= _INSTALL_WATCHDOG_SEC * 2:
+        return None
+    if active:
+        err = "安装看门狗超时（脚本仍在运行但长时间无结果）"
+    else:
+        err = "安装看门狗超时（脚本无结果且已退出）"
+    return err, f"更新失败：{err}"
 
 def _restore() -> None:
     try:
@@ -109,7 +262,24 @@ def _restore() -> None:
                     snap.update(status="error", progress=f"更新失败：{err}",
                                 last_error=err, finished_at=time.time())
                 else:
+                    # 看门狗：脚本无结果时校验瞬态单元是否仍活跃 + 是否超时，
+                    # 避免 installing 永久卡死（脚本被杀 / systemd-run 失败）。
                     snap["progress"] = "正在应用更新，等待脚本结果确认…"
+                    ver = _restarted_into_target(snap)
+                    hit = None
+                    if not ver:
+                        hit = _watchdog_timeout(snap)
+                        if hit:
+                            # 旧版本状态可能缺少 install_started；超时后仍按版本判定。
+                            ver = _matched_release_version(snap)
+                    if ver:
+                        snap.update(status="done",
+                                    progress="安装完成，服务已重启并确认",
+                                    updated_version=snap.get("updated_version") or ver,
+                                    finished_at=time.time(), last_error="")
+                    elif hit:
+                        snap.update(status="error", last_error=hit[0],
+                                    progress=hit[1], finished_at=time.time())
             _STATE.update(snap)
     except Exception:  # noqa: BLE001
         pass
@@ -121,8 +291,26 @@ _restore()
 
 # --------------------------------------------------------------- 版本
 
+def _known_installed_version() -> str:
+    """VERSION 文件短暂缺失（热替换窗口）时的兜底版本。
+
+    绝不能在这段时间返回 0.0.0：旧逻辑会让管理页误判“有更新”，用户反复
+    下载同一个包，形成 100% 后仍提示更新的死循环。
+    """
+    for key in ("updated_version",):
+        v = str(_STATE.get(key) or "").strip()
+        if v and v != "0.0.0":
+            return v
+    info = _STATE.get("info")
+    if isinstance(info, dict):
+        v = str(info.get("current_version") or "").strip()
+        if v and v != "0.0.0":
+            return v
+    return ""
+
+
 def current_version() -> str:
-    """读取打包/仓库根目录 VERSION；读不到返回 '0.0.0'。"""
+    """读取打包/仓库根目录 VERSION；文件暂缺时回退到已知安装版本。"""
     for cand in (_ROOT / "VERSION", Path(__file__).resolve().parent / "VERSION"):
         try:
             v = cand.read_text(encoding="utf-8").strip()
@@ -130,7 +318,7 @@ def current_version() -> str:
                 return v
         except OSError:
             continue
-    return "0.0.0"
+    return _known_installed_version() or "0.0.0"
 
 
 def _own_rev(v: str) -> int:
@@ -139,9 +327,35 @@ def _own_rev(v: str) -> int:
     return int(r.group(1)) if r else 0
 
 
+def _full_key(v: str) -> tuple:
+    """上游版本 + 自有小版本：比较与“是否同一版本”的判断都用它。"""
+    return (_version_key(v), _own_rev(v))
+
+
 def is_newer(latest: str, current: str | None = None) -> bool:
-    cur = current or current_version()
-    return (_version_key(latest), _own_rev(latest)) > (_version_key(cur), _own_rev(cur))
+    return _full_key(latest) > _full_key(current or current_version())
+
+
+def _reconcile_info(info: dict | None, current: str | None = None) -> bool:
+    """让缓存里的 update_available 与当前真实版本保持一致。
+
+    检查结果有 30 分钟缓存；安装完成后 VERSION 已经变成新版本，但缓存仍可能
+    带着旧的 update_available=True，导致页面继续提示更新。每次读取状态都按
+    当前版本重算，返回是否有变化（调用方负责持久化）。
+    """
+    if not isinstance(info, dict):
+        return False
+    cur = str(current or current_version())
+    changed = False
+    if str(info.get("current_version") or "") != cur:
+        info["current_version"] = cur
+        changed = True
+    available = is_newer(info.get("version") or "", cur)
+    if bool(info.get("update_available")) != available:
+        info["update_available"] = available
+        changed = True
+    return changed
+
 
 
 def edition_full() -> bool:
@@ -267,14 +481,22 @@ def _normalize(release: dict, full: bool) -> dict:
 def check_sync(force: bool = False) -> dict:
     """检查更新（同步、带缓存）。仅在工作线程执行，避免网络阻塞事件循环。"""
     now = time.time()
+    cached = False
+    busy = False
     with _LOCK:
         if (not force and _STATE["info"]
                 and now - _STATE["last_check"] < CHECK_TTL):
-            return _snapshot()
-        if _STATE["status"] in ("checking", "downloading", "installing"):
-            return _snapshot()
-        _STATE["status"] = "checking"
-        _STATE["progress"] = "正在检查 GitHub 更新…"
+            cached = True
+        elif _STATE["status"] in ("checking", "downloading", "installing"):
+            busy = True
+        else:
+            _STATE["status"] = "checking"
+            _STATE["progress"] = "正在检查 GitHub 更新…"
+    if cached or busy:
+        # issue #169：管理页重新检测走的是 /update/check，而不是 /update/status。
+        # 这里必须像 status() 一样核对 apply-result / 看门狗 / 版本完成状态，
+        # 否则升级完成后重新检测会永远回显旧的 installing。
+        return _view()
 
     full = edition_full()
     try:
@@ -304,10 +526,13 @@ async def check(force: bool = False) -> dict:
 
 def _snapshot() -> dict:
     """组装状态视图（不加锁；调用方需自行确保不在写竞争中或已持锁）。"""
+    cur = current_version()
     info = dict(_STATE["info"]) if _STATE["info"] else None
+    # 只修正返回给页面的副本；需要持久化的调用方会显式 _reconcile_info。
+    _reconcile_info(info, cur)
     return {
         "code": 0,
-        "current_version": current_version(),
+        "current_version": cur,
         "edition": "native",
         "channel": _get_channel(),
         "status": _STATE["status"],
@@ -324,7 +549,13 @@ def _view() -> dict:
     with _LOCK:
         # 安装由独立脚本执行；每次读状态时核对其真实结果，绝不提前报成功。
         result = _apply_result_text()
-        changed = False
+        changed = _reconcile_info(_STATE.get("info"), current_version())
+        # “安装完成”只短暂展示；否则管理页会永远停在“服务正在重启”。
+        if _STATE["status"] == "done":
+            finished = float(_STATE.get("finished_at") or 0.0)
+            if not finished or time.time() - finished > _DONE_TTL:
+                _STATE.update(status="idle", progress="")
+                changed = True
         if _STATE["status"] in ("installing", "done"):
             if result.startswith("OK "):
                 ver = result[3:].strip()
@@ -341,6 +572,24 @@ def _view() -> dict:
                 if _STATE["status"] != "error" or _STATE.get("last_error") != err:
                     _STATE.update(status="error", progress=f"更新失败：{err}",
                                   last_error=err, finished_at=time.time())
+                    changed = True
+            else:
+                # issue #156：轮询期间同样要跑看门狗，否则脚本被杀后永久卡在 installing。
+                ver = _restarted_into_target(_STATE)
+                hit = None
+                if not ver:
+                    hit = _watchdog_timeout(_STATE)
+                    if hit:
+                        ver = _matched_release_version(_STATE)
+                if ver:
+                    _STATE.update(status="done",
+                                  progress="安装完成，服务已重启并确认",
+                                  updated_version=_STATE.get("updated_version") or ver,
+                                  finished_at=time.time(), last_error="")
+                    changed = True
+                elif hit:
+                    _STATE.update(status="error", last_error=hit[0],
+                                  progress=hit[1], finished_at=time.time())
                     changed = True
         if changed:
             _persist()
@@ -367,12 +616,22 @@ async def start_update() -> dict:
         if _STATE["status"] in ("checking", "downloading", "installing"):
             return {"code": 409, "msg": "已有更新任务在进行中", "data": _snapshot()}
         info = dict(_STATE["info"]) if _STATE["info"] else None
+        if info and _reconcile_info(info, current_version()):
+            _STATE["info"] = info
+            _persist()
         if not info or not info.get("update_available"):
-            return {"code": 400, "msg": "当前没有可安装的更新", "data": _snapshot()}
+            return {"code": 400, "msg": "当前已是最新版本，无需更新", "data": _snapshot()}
+        # 双保险：即使缓存标记异常，目标版本也必须严格新于当前版本。
+        if not is_newer(info.get("version") or "", current_version()):
+            info["update_available"] = False
+            _STATE["info"] = info
+            _persist()
+            return {"code": 400, "msg": "当前已是最新版本，无需更新", "data": _snapshot()}
         if not info.get("asset"):
             return {"code": 400, "msg": "该版本未提供对应安装包", "data": _snapshot()}
         # 自更新走 systemd-run 瞬态单元热替换，无需应用中心 CLI。
-        if os.geteuid() != 0:
+        euid = _current_euid()
+        if euid is not None and euid != 0:
             return {"code": 500, "msg": "自更新需要以 root 运行（应用特权未就绪）",
                     "data": _snapshot()}
         _STATE["status"] = "downloading"
@@ -469,24 +728,31 @@ def _live_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def _write_upgrade_script(pkg: Path, target_version: str) -> Path:
-    """生成独立热替换脚本。由 systemd-run 瞬态单元以 root 执行。"""
+def _write_upgrade_script(pkg: Path, target_version: str, work: Path) -> Path:
+    """生成独立热替换脚本。由 systemd-run 瞬态单元以 root 执行。
+    所有路径经 shlex.quote；version 先过白名单；工作目录为私有随机目录。"""
+    _check_update_name(target_version, "version")
     root = _live_root()
-    work = Path("/tmp/fnmedia-update")
     script = work / "apply-update.sh"
     marker = work / "apply-result"
     extract = work / ("extract-" + target_version.replace(".", "_"))
-    pkg_q = str(pkg)
-    extract_q = str(extract)
-    root_q = str(root)
-    marker_q = str(marker)
+    work_q = shlex.quote(str(work))
+    pkg_q = shlex.quote(str(pkg))
+    extract_q = shlex.quote(str(extract))
+    root_q = shlex.quote(str(root))
+    marker_q = shlex.quote(str(marker))
     body = f"""#!/usr/bin/env bash
 # fnmedia-ext 自更新热替换（瞬态系统单元执行，与 fpk upgrade 生命周期等价）。
 set -uo pipefail
-exec >/tmp/fnmedia-update/apply.log 2>&1
+WORK={work_q}
+exec >"$WORK/apply.log" 2>&1
 echo "[upd] start $(date -Is) target={target_version}"
-PKG={pkg_q!r}; EXTRACT={extract_q!r}; ROOT={root_q!r}; MARK={marker_q!r}
+PKG={pkg_q}; EXTRACT={extract_q}; ROOT={root_q}; MARK={marker_q}
 fail(){{ echo "[upd] FAIL: $*"; echo "FAIL $*" > "$MARK"; exit 1; }}
+# 任何退出路径都要留下结果标记：被杀（SIGTERM）/set -u 报错/中途 return 时
+# 也写 FAIL，避免管理页永远停在「等待执行结果确认」（issue #156）。
+cleanup(){{ rc=$?; if [ ! -s "$MARK" ]; then echo "[upd] FAIL: 异常退出 rc=$rc（见本目录 apply.log）"; echo "FAIL 升级脚本异常退出（rc=$rc）" > "$MARK"; fi }}
+trap cleanup EXIT
 rm -rf "$EXTRACT"; mkdir -p "$EXTRACT"
 # fpk 外层为 tar.gz，内层 app.tgz 内是 repo/
 tar xzf "$PKG" -C "$EXTRACT" app.tgz || fail "解开 fpk 失败"
@@ -497,8 +763,8 @@ NEWVER="$(cat "$EXTRACT/repo/VERSION" 2>/dev/null | tr -d '[:space:]')"
 echo "[upd] new version=$NEWVER"
 # 备份运行态：state + 用户自行导入/产生的本地资产（guard 源、spider jar、
 # 本地配置等）。这些不随安装包分发，但热替换必须原样保留。
-BK=/tmp/fnmedia-update/state-backup.tar.gz
-rm -f "$BK" /tmp/fnmedia-update/localjson-backup.tar.gz
+BK="$WORK/state-backup.tar.gz"
+rm -f "$BK" "$WORK/localjson-backup.tar.gz"
 TARARGS=()
 [ -d "$ROOT/state" ] && TARARGS+=(state)
 [ -d "$ROOT/proxy/assets/guard" ] && TARARGS+=(proxy/assets/guard)
@@ -536,7 +802,7 @@ else
 fi
 # 恢复运行态（state / 本地资产 / local.json）
 [ -f "$BK" ] && tar xzf "$BK" -C "$ROOT" || true
-[ -f /tmp/fnmedia-update/localjson-backup.tar.gz ] && tar xzf /tmp/fnmedia-update/localjson-backup.tar.gz -C "$ROOT" || true
+[ -f "$WORK/localjson-backup.tar.gz" ] && tar xzf "$WORK/localjson-backup.tar.gz" -C "$ROOT" || true
 # 仅清理字节码缓存（不碰任何数据文件）
 find "$ROOT/proxy" -name '__pycache__' -type d -prune -exec rm -rf {{}} + 2>/dev/null || true
 echo "[upd] code replaced; installed VERSION=$(cat "$ROOT/VERSION" 2>/dev/null)"
@@ -545,6 +811,16 @@ bash "$ROOT/deploy/install.sh" || fail "install.sh 启动失败"
 sleep 3
 if systemctl is-active --quiet fnmedia-ext.service; then
   echo "[upd] OK service active; VERSION=$(cat "$ROOT/VERSION")"
+  # 自更新绕过了应用中心：install.sh 只做 systemctl，应用中心记录仍停在未启用，
+  # 页面会显示「启用」按钮（issue #176）。服务 active 后通知应用中心 start
+  # 刷新其状态；命令缺失或失败不阻断本次升级（旧版 fnOS/离线环境）。
+  AC="$(command -v appcenter-cli 2>/dev/null || true)"
+  [ -n "$AC" ] || AC=/usr/trim/bin/appcenter-cli
+  if [ -x "$AC" ]; then
+    "$AC" start fnmedia-ext >/dev/null 2>&1 || echo "[upd] WARN appcenter start 失败（不影响服务）"
+  else
+    echo "[upd] WARN 未找到 appcenter-cli，跳过应用中心启用"
+  fi
   echo "OK $NEWVER" > "$MARK"
 else
   fail "服务未正常启动"
@@ -555,15 +831,34 @@ fi
     return script
 
 
-def _launch_transient_updater(pkg: Path, target_version: str) -> None:
-    """用 systemd-run 启动独立瞬态单元执行热替换；单元独立于本服务 cgroup。"""
-    script = _write_upgrade_script(pkg, target_version)
+def _launch_transient_updater(pkg: Path, target_version: str) -> dict:
+    """用 systemd-run 启动独立瞬态单元执行热替换；单元独立于本服务 cgroup。
+
+    返回本次升级的落盘元信息（work_dir/apply_result_path/install_started/
+    update_unit），由调用方写入进度状态。历史实现在这里漏传 work 参数，
+    _write_upgrade_script(pkg, target_version) 直接 TypeError 被外层 except
+    吞掉，用户看到「下载完成后版本不变」（#136）。
+    """
+    work = _new_work_dir()
+    script = _write_upgrade_script(pkg, target_version, work)
     # 先清结果标记
     try:
         (Path("/tmp/fnmedia-update") / "apply-result").unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
         pass
     unit = "fnmedia-ext-auto-update.service"
+    meta = {"work_dir": str(work),
+            "apply_result_path": str(work / "apply-result"),
+            "install_started": time.time(),
+            "update_unit": unit if shutil.which("systemd-run") else ""}
+    # issue #160：脚本可能在本函数返回前就停服（解包很快时），必须先把结果
+    # 路径/起始时间落盘，否则重启后的新进程读不到 apply-result_path，永久卡在
+    # 「等待脚本结果确认」。
+    with _LOCK:
+        _STATE.update(status="installing",
+                      progress="升级脚本已启动，等待执行结果确认…",
+                      updated_version=target_version, **meta)
+    _persist()
     if shutil.which("systemd-run"):
         cmd = ["systemd-run", "--unit", unit, "--collect",
                "--description", "fnmedia-ext self update",
@@ -576,6 +871,7 @@ def _launch_transient_updater(pkg: Path, target_version: str) -> None:
                      start_new_session=True)
     # 给瞬态单元一点启动时间
     time.sleep(1.5)
+    return meta
 
 
 def _blocking_install(info: dict, binp: str) -> None:
@@ -615,13 +911,15 @@ def _blocking_install(info: dict, binp: str) -> None:
         # 停 fnmedia-ext 不会连带杀掉它）。它与 fpk 的 upgrade_init/callback 等价：
         # 停服→备份 state→解包校验→rsync 覆盖 repo 代码（保留 .venv/state）→
         # 恢复 state→install.sh 渲染并重启服务。不依赖应用中心 wizard RPC。
-        _launch_transient_updater(pkg_path, info["version"])
+        launch = _launch_transient_updater(pkg_path, info["version"])
 
         with _LOCK:
             # 脚本刚启动不代表成功；status() 必须等 apply-result=OK 才能进入 done。
             _STATE.update(status="installing",
                           progress="升级脚本已启动，等待执行结果确认…",
                           updated_version=info["version"])
+            if isinstance(launch, dict):
+                _STATE.update(launch)
         _persist()
     except Exception as exc:  # noqa: BLE001
         with _LOCK:

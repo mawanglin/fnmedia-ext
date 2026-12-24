@@ -15,9 +15,13 @@ import contextvars
 import json
 import threading
 import time
+from itertools import islice
 from pathlib import Path
 
-_STATE = Path(__file__).resolve().parent.parent / "state" / "history.json"
+import state_paths
+
+# 状态目录可注入（FNM_STATE_DIR），跑测试/预览不写安装位 state。
+_STATE = Path(state_paths.data_dir()) / "history.json"
 _LOCK = threading.RLock()
 _FLUSH_INTERVAL = 3.0
 _MAX = 500
@@ -80,11 +84,11 @@ def _ep_index_from_guid(item_guid: str) -> int | None:
 
 
 def build_snapshot(brief: dict, item_guid: str = "",
-                   ep: dict | None = None) -> dict | None:
+                   ep: dict | None = None, line: str = "") -> dict | None:
     """从 store 里的完整 brief 构造精简、可重建播放的历史快照。
 
     - 元信息字段直接保留（海报/标题/年份/locator 等，体积小）。
-    - 剧集只保留「当前集」在各线路的播放条目（限前 N 条线路），不存整剧几百集，
+    - 剧集只保留「当前集」在各线路的播放条目（最多 N 条，为实播线路保留名额），不存整剧几百集，
       控制单条快照体积；电影保留其（通常单条）线路条目。
     - 集序号优先取 ep 元数据（真实 ep guid 是 hash 无法反解），其次解析明文 guid。
     - 超过软上限则丢弃 lines，只留元信息（续播时仍可重新搜索补线）。
@@ -108,21 +112,43 @@ def build_snapshot(brief: dict, item_guid: str = "",
         if isinstance(ep, dict):
             snap["_ep_guid"] = ep.get("ep_guid", item_guid)
     slim_lines: dict = {}
+    original = None
     if isinstance(lines, dict):
-        for line_name, eps in list(lines.items())[:_SNAPSHOT_EP_LINES]:
-            if not isinstance(eps, list) or not eps:
-                continue
-            if ep_idx is None:
-                kept = [dict(e) for e in eps[:1] if isinstance(e, dict)]
-            elif 0 <= ep_idx < len(eps):
-                kept = [dict(eps[ep_idx])]
-            else:
-                kept = []
-            if kept:
-                slim_lines[line_name] = kept
+        idx = 0 if ep_idx is None else ep_idx
+
+        def entry(eps):
+            if (isinstance(eps, list) and 0 <= idx < len(eps)
+                    and isinstance(eps[idx], dict) and eps[idx]):
+                return [dict(eps[idx])]
+            return None
+
+        for name, eps in islice(lines.items(), _SNAPSHOT_EP_LINES):
+            if kept := entry(eps):
+                slim_lines[name] = kept
+        # Keep the displayed order. A late manual pick replaces only the last
+        # backup, and only when this exact episode exists on that source.
+        if isinstance(line, str) and line and line not in slim_lines:
+            if played := entry(lines.get(line)):
+                original = slim_lines.copy()
+                if len(slim_lines) >= _SNAPSHOT_EP_LINES:
+                    slim_lines.popitem()
+                slim_lines[line] = played
     snap["lines"] = slim_lines
+    # 记录用户当时实际播放的线路（含二级目录墙手切的固定线）。续播/选集时
+    # 若该线仍存在就沿用它，避免被 best_line 重新选优跳到别的源。
+    if line:
+        snap["_line"] = str(line)
+
+    def fits():
+        return len(json.dumps(snap, ensure_ascii=False).encode("utf-8")) <= _SNAPSHOT_MAX_BYTES
+
     try:
-        if len(json.dumps(snap, ensure_ascii=False).encode("utf-8")) > _SNAPSHOT_MAX_BYTES:
+        if not fits():
+            # A large, newly included URL must not erase usable fallback lines.
+            if original is not None:
+                snap["lines"] = original
+                if fits():
+                    return snap
             snap["lines"] = {}
             snap["_slim"] = True
     except (TypeError, ValueError):
@@ -205,7 +231,7 @@ class History:
                 self._dirty = True
 
     def record(self, body: dict, user: str | None = None,
-               snapshot: dict | None = None) -> bool:
+               snapshot: dict | None = None, line: str = "") -> bool:
         """处理一次 play/record 上报，返回是否为我们的在线条目。
 
         snapshot 为可选的精简 brief 快照（build_snapshot 产物），用于在 store
@@ -221,6 +247,17 @@ class History:
             prev = bucket.get(ig, {})
             ts = int(float(body.get("ts", 0) or 0))
             duration = int(float(body.get("duration", 0) or 0))
+            _prev_ts = int(prev.get("ts", 0) or 0)
+            # 有效新值覆盖：允许用户拖动回看（旧的 max() 会把进度永久钉在最大值，
+            # 重看时播放器被 EXT-X-START 注入到片尾/越界点）。只挡三类无效上报：
+            # 0~2 秒的起播初始化、超过已知时长的脏值。显式 reset 不受限。
+            _new_ts = ts
+            if _new_ts <= 0:
+                _new_ts = _prev_ts
+            elif duration > 0 and _new_ts > duration + 5:
+                _new_ts = duration if _prev_ts <= duration else _prev_ts
+            elif _new_ts <= 2 and _prev_ts > 30:
+                _new_ts = _prev_ts
             rec = {
                 "item_guid": ig,
                 "media_guid": body.get("media_guid", prev.get("media_guid", "")),
@@ -229,17 +266,24 @@ class History:
                 "subtitle_guid": body.get("subtitle_guid",
                                           prev.get("subtitle_guid", "")),
                 "resolution": body.get("resolution", prev.get("resolution", "")),
-                "ts": max(ts, int(prev.get("ts", 0))),
+                "ts": _new_ts,
                 "duration": duration or int(prev.get("duration", 0)),
                 "updated_at": time.time(),
             }
-            # 沿用已有的快照（重复高频上报不必每次重算）；新快照有效才覆盖。
+            # 记住实际播放线路：显式入参 > 快照携带 > 上次记录（避免被空值清掉）。
+            _ln = str(line or "").strip()
+            if not _ln and isinstance(snapshot, dict):
+                _ln = str(snapshot.get("_line") or "").strip()
+            if not _ln:
+                _ln = str(prev.get("line") or "").strip()
+            if _ln:
+                rec["line"] = _ln
             if prev.get("snapshot"):
                 rec["snapshot"] = prev["snapshot"]
             if isinstance(snapshot, dict) and snapshot.get("guid"):
                 rec["snapshot"] = snapshot
-            # 只有上报进度回退（重新播放）才允许变小：以更大 ts 为准，除非显式重置
-            if ts < int(prev.get("ts", 0)) and body.get("reset"):
+            # 显式重置（重新播放/从头播放）：无条件采用客户端上报值
+            if body.get("reset") and ts >= 0:
                 rec["ts"] = ts
             bucket[ig] = rec
             self._dirty = True
@@ -254,6 +298,36 @@ class History:
             rec = self._users.get(u, {}).get(item_guid) or {}
             snap = rec.get("snapshot")
             return dict(snap) if isinstance(snap, dict) else None
+
+    def line_of(self, online_guid: str, item_guid: str = "",
+                user: str | None = None) -> str:
+        """取用户在这部片上最近实际播放的线路名（无记录返回 ""）。
+
+        优先级：指定集记录 → 该剧名下最近交互的集级记录（快照 guid 匹配）
+        → 影片级记录。线上历史不含 line 的旧数据自然返回空，由调用方回落。
+        """
+        if not online_guid and not item_guid:
+            return ""
+        with _LOCK:
+            u = current_user() if user is None else str(user or "")
+            bucket = self._users.get(u, {})
+            if item_guid:
+                ln = str((bucket.get(item_guid) or {}).get("line") or "").strip()
+                if ln:
+                    return ln
+            best_rec, best_ts = None, -1.0
+            for rec in bucket.values():
+                snap = rec.get("snapshot")
+                snap_guid = snap.get("guid") if isinstance(snap, dict) else ""
+                if snap_guid != online_guid and rec.get("item_guid") != online_guid:
+                    continue
+                ln = str(rec.get("line") or "").strip()
+                if not ln:
+                    continue
+                ts = float(rec.get("updated_at", 0) or 0)
+                if ts > best_ts:
+                    best_rec, best_ts = ln, ts
+            return best_rec or ""
 
     def latest_episode_record(self, online_guid: str,
                               user: str | None = None) -> dict | None:
@@ -350,14 +424,66 @@ class History:
             nxt = min(last_i + 1, len(ep_guids) - 1)
             return ep_guids[nxt], 0
 
+    def has(self, item_guid: str, user: str | None = None) -> bool:
+        """该 guid 是否存在于当前账号的本地历史（不依赖 store 易失缓存）。
+
+        升级/重启后 store 的标题与剧集索引是空的，旧记录只能由 history.json
+        本身证明归属；删除判断必须走这里，否则会把旧记录误当成官方条目转发
+        上游，得到 403「没有访问权限」。
+        """
+        if not item_guid:
+            return False
+        with _LOCK:
+            u = current_user() if user is None else str(user or "")
+            if u:
+                bucket = self._bucket(u)
+                self._adopt_global_if_needed(u, bucket)
+                bucket = self._users.get(u, {})
+            else:
+                bucket = self._users.get("", {})
+            return item_guid in bucket
+
     @staticmethod
     def _finished(r: dict) -> bool:
         ts = int(r.get("ts", 0) or 0)
         dur = int(r.get("duration", 0) or 0)
         return bool(dur) and ts >= dur * 0.95
 
-    def delete(self, item_guids, user: str | None = None) -> int:
+    def has_show(self, online_guid: str, user: str | None = None) -> bool:
+        """该影片/剧集 guid 名下是否有历史记录（按快照 guid 匹配）。
+
+        客户端「播放记录」按剧折叠，删除时可能提交剧集 guid 而非具体集的
+        hash guid；升级后 store 已无索引，只能靠快照里的 guid 认领。
+        """
+        if not online_guid:
+            return False
+        with _LOCK:
+            u = current_user() if user is None else str(user or "")
+            if u:
+                bucket = self._bucket(u)
+                self._adopt_global_if_needed(u, bucket)
+                bucket = self._users.get(u, {})
+            else:
+                bucket = self._users.get("", {})
+            for g, rec in bucket.items():
+                if g == online_guid:
+                    return True
+                snap = rec.get("snapshot")
+                if isinstance(snap, dict) and snap.get("guid") == online_guid:
+                    return True
+            return False
+
+    def delete(self, item_guids, user: str | None = None,
+               shows=None) -> int:
+        """删除历史记录。
+
+        shows 为可选的剧集/影片 guid 集合：同一部剧可能有多集各自一条记录，
+        而客户端「播放记录」按剧折叠成一张卡，只删卡片那一条会让其他集的记录
+        立刻把卡片顶回来（看起来删不掉）。因此按剧删除时把该剧名下所有记录
+        一并清掉。
+        """
         ids = item_guids if isinstance(item_guids, (list, tuple)) else [item_guids]
+        show_set = {str(s) for s in (shows or ()) if s}
         n = 0
         with _LOCK:
             u = current_user() if user is None else str(user or "")
@@ -366,6 +492,13 @@ class History:
                 if g in bucket:
                     del bucket[g]
                     n += 1
+            if show_set:
+                for g, rec in list(bucket.items()):
+                    snap = rec.get("snapshot")
+                    sg = snap.get("guid") if isinstance(snap, dict) else ""
+                    if (sg and sg in show_set) or g in show_set:
+                        del bucket[g]
+                        n += 1
             if n:
                 self._dirty = True
                 self._flush_locked(force=True)

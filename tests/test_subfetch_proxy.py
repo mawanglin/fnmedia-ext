@@ -104,5 +104,47 @@ class FetchFirstProxyTests(unittest.TestCase):
         self.assertIn("ConnectError", err)
 
 
+class GithubMirrorCandidateTests(unittest.TestCase):
+    def test_ghproxy_wrapper_is_unwrapped_and_mirrors_are_added(self):
+        url = ("https://ghproxy.net/https://raw.githubusercontent.com/o/r/"
+               "refs/heads/main/%E8%99%8E.js")
+        cands = subfetch.github_mirror_candidates(url)
+        self.assertEqual(
+            cands[0],
+            "https://raw.githubusercontent.com/o/r/refs/heads/main/%E8%99%8E.js")
+        self.assertIn(
+            "https://cdn.jsdelivr.net/gh/o/r@main/%E8%99%8E.js", cands)
+        self.assertTrue(any(
+            c.startswith("https://gh-proxy.com/https://raw.githubusercontent.com/o/r/main/")
+            for c in cands))
+        self.assertFalse(any("@refs/heads/" in c for c in cands))
+        self.assertEqual(len(cands), len(set(cands)))
+
+    def test_raw_url_keeps_original_first(self):
+        url = "https://raw.githubusercontent.com/o/r/main/a.js"
+        cands = subfetch.github_mirror_candidates(url)
+        self.assertEqual(cands[0], url)
+        self.assertIn("https://cdn.jsdelivr.net/gh/o/r@main/a.js", cands)
+
+    def test_ghproxy_without_inner_scheme_does_not_double_host(self):
+        """gh-proxy.com/raw.githubusercontent.com/owner/repo/... 的常见写法。
+
+        以前会拼成 raw.githubusercontent.com/raw.githubusercontent.com/... 的
+        死链，所有镜像都失败后只能回落原包裹站，单个规则脚本要等 40 秒以上。
+        """
+        url = ("https://gh-proxy.com/raw.githubusercontent.com/yw88075/tvbox/"
+               "main/dr/js/x.js")
+        cands = subfetch.github_mirror_candidates(url)
+        self.assertEqual(
+            cands[0], "https://raw.githubusercontent.com/yw88075/tvbox/main/dr/js/x.js")
+        self.assertIn("https://cdn.jsdelivr.net/gh/yw88075/tvbox@main/dr/js/x.js", cands)
+        self.assertFalse(any("raw.githubusercontent.com/raw.githubusercontent.com" in c
+                             for c in cands))
+        self.assertEqual(len(cands), len(set(cands)))
+
+    def test_non_github_url_unchanged(self):
+        url = "https://example.test/a.js"
+        self.assertEqual(subfetch.github_mirror_candidates(url), [url])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
